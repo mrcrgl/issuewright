@@ -65,6 +65,21 @@ pub struct Record {
     pub dir: PathBuf,
     pub branch: String,
     pub kind: Kind,
+    /// The session's gh config directory, which holds its current token.
+    /// Missing in records of sessions started before there was one.
+    #[serde(default)]
+    pub gh_config: Option<PathBuf>,
+}
+
+impl Record {
+    /// The session's current GitHub token: the one issuewright keeps fresh
+    /// in its gh config directory, else the `GH_TOKEN` it started with.
+    fn gh_token(&self) -> Option<String> {
+        self.gh_config
+            .as_deref()
+            .and_then(crate::gh_config::read_token)
+            .or_else(|| std::env::var("GH_TOKEN").ok().filter(|t| !t.is_empty()))
+    }
 }
 
 /// Where the records live: `~/.local/state/issuewright/sessions`, with the home
@@ -160,7 +175,7 @@ impl Git {
             ssh_auth_sock: std::env::var("SSH_AUTH_SOCK").ok(),
             // Fetching uses the session's own token, through gh's
             // credential helper.
-            gh_token: std::env::var("GH_TOKEN").ok(),
+            gh_token: rec.gh_token(),
         })
     }
 
@@ -335,10 +350,7 @@ fn check_rerun(run: &Value, branch: &str, default_branch: &str) -> Result<()> {
 }
 
 fn rerun_ci(rec: &Record, run: u64) -> Result<()> {
-    let token = std::env::var("GH_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty())
-        .context("GH_TOKEN is not set")?;
+    let token = rec.gh_token().context("the session has no GitHub token")?;
     let http = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
         .user_agent("issuewright")
@@ -442,6 +454,7 @@ mod tests {
             dir: dir.join("slot"),
             branch: "feat/1-x".into(),
             kind: Kind::Implement,
+            gh_config: None,
         };
         std::fs::write(
             record_path(dir, repo, slot),

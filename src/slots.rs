@@ -17,6 +17,8 @@ pub struct Slot {
     pub dir: PathBuf,
     pub tmp: PathBuf,
     pub base: PathBuf,
+    /// The session's `GH_CONFIG_DIR`, which holds its token.
+    pub gh_config: PathBuf,
 }
 
 impl Slot {
@@ -26,6 +28,7 @@ impl Slot {
             dir: root.join(index.to_string()),
             tmp: root.join(format!("tmp-{index}")),
             base: root.join(".base"),
+            gh_config: crate::gh_config::dir(cfg, repo, index),
         }
     }
 
@@ -208,13 +211,20 @@ pub fn reset(slot: &Slot, branch: &str, token: &str) -> Result<Reset> {
     git(dir, token, &["reset", "--hard"])?;
     git(dir, token, &["clean", "-fdx", "-e", "target/"])?;
     // Clear the slot's temp directory too.
-    clear_dir(&slot.tmp)?;
-    std::fs::create_dir_all(slot.tmp.join("gh-config"))?;
+    empty_dir(&slot.tmp)?;
     Ok(Reset {
         branch: branch.to_string(),
         continued,
         default_branch: default,
     })
+}
+
+/// Leaves `dir` existing and empty. A session needs its temp directory: it
+/// is `TMPDIR`, and the sandbox puts its sockets there, so without it no
+/// command runs.
+fn empty_dir(dir: &Path) -> Result<()> {
+    clear_dir(dir)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))
 }
 
 /// Removes `dir`, whatever a session left in it. Go's module cache is
@@ -655,6 +665,23 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[test]
+    fn the_temp_directory_is_left_empty_but_there() {
+        let root = std::env::temp_dir().join(format!("issuewright-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tmp = root.join("tmp-1");
+        std::fs::create_dir_all(tmp.join("left/behind")).unwrap();
+        std::fs::write(tmp.join("file"), "x").unwrap();
+        empty_dir(&tmp).unwrap();
+        assert!(tmp.is_dir());
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        // A slot used for the first time has none yet.
+        std::fs::remove_dir_all(&tmp).unwrap();
+        empty_dir(&tmp).unwrap();
+        assert!(tmp.is_dir());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// Locks a killed git command left behind don't block the slot: its own
     /// worktree's go at once, shared ones once they are old.
     #[test]
@@ -665,6 +692,7 @@ mod tests {
             dir: root.join("1"),
             tmp: root.join("tmp-1"),
             base: root.join(".base"),
+            gh_config: root.join("gh-1"),
         };
         let common = slot.git_common_dir();
         let own = common.join("worktrees/1");

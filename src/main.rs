@@ -5,6 +5,7 @@ mod app;
 mod body;
 mod config;
 mod daemon;
+mod gh_config;
 mod github;
 mod graph;
 mod health;
@@ -315,7 +316,7 @@ fn show_session(
     };
     let socket = signing::socket_path(cfg);
     let signs = public_key.as_deref().map(|k| (socket.as_path(), k));
-    for (k, v) in session::environment(cfg, r, &s, "<token>", signs) {
+    for (k, v) in session::environment(cfg, r, &s, signs) {
         eprintln!("  {k}={v}");
     }
     eprintln!("\nWorking directory: {}", s.dir.display());

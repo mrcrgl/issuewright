@@ -83,9 +83,15 @@ pub fn run(cfg: &Config, repo: &str, slot: usize) -> Result<()> {
     let Some(window) = &lock.tmux_window else {
         return Ok(());
     };
-    let gh = match std::env::var("GH_TOKEN") {
-        Ok(t) if !t.is_empty() => Gh::with_token(t),
-        _ => Gh::new(cfg.gh_user.as_deref())?,
+    // The session's current token, which issuewright keeps fresh; a session
+    // started before that has it in GH_TOKEN.
+    let token = cfg
+        .repo(repo)
+        .and_then(|r| crate::gh_config::read_token(&crate::gh_config::dir(cfg, r, slot)))
+        .or_else(|| std::env::var("GH_TOKEN").ok().filter(|t| !t.is_empty()));
+    let gh = match token {
+        Some(t) => Gh::with_token(t),
+        None => Gh::new(cfg.gh_user.as_deref())?,
     };
     let (open, labels) = gh
         .state_and_labels(&lock.issue)?
