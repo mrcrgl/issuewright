@@ -527,6 +527,14 @@ fn generated_settings(
     if let Ok(d) = crate::tools::records_dir() {
         deny_read.push(d.to_string_lossy().into_owned());
     }
+    // The other slots' tokens: a reviewer's is the review app's, which would
+    // let a session approve its own PR.
+    deny_read.extend(
+        crate::gh_config::all_dirs(cfg)
+            .into_iter()
+            .filter(|d| *d != slot.gh_config)
+            .map(|d| d.to_string_lossy().into_owned()),
+    );
     let mut deny: Vec<String> = deny_read.iter().flat_map(|p| read_rules(p)).collect();
     deny.extend(s.effective_deny(repo));
     if matches!(kind, Kind::Review | Kind::EpicCheck) {
@@ -582,7 +590,6 @@ pub fn environment(
     cfg: &Config,
     repo: &RepoConfig,
     slot: &Slot,
-    token: &str,
     signing: Option<(&Path, &str)>,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -614,7 +621,6 @@ pub fn environment(
         env.insert(format!("GIT_CONFIG_KEY_{i}"), k.to_string());
         env.insert(format!("GIT_CONFIG_VALUE_{i}"), v);
     }
-    env.insert("GH_TOKEN".into(), token.to_string());
     env.insert(
         "CARGO_HOME".into(),
         cargo_home().to_string_lossy().into_owned(),
@@ -624,11 +630,11 @@ pub fn environment(
         slot.target_dir().to_string_lossy().into_owned(),
     );
     env.insert("TMPDIR".into(), slot.tmp.to_string_lossy().into_owned());
-    // gh would read the user's hosts.yml (other accounts' tokens), which the
-    // sandbox blocks; an empty config dir makes it use GH_TOKEN alone.
+    // The token is in this directory's hosts.yml, not in GH_TOKEN, so that
+    // issuewright can replace it while the session runs (see gh_config).
     env.insert(
         "GH_CONFIG_DIR".into(),
-        slot.tmp.join("gh-config").to_string_lossy().into_owned(),
+        slot.gh_config.to_string_lossy().into_owned(),
     );
     env.insert("CLAUDE_CODE_SUBAGENT_MODEL".into(), "sonnet".into());
     for (k, v) in cfg.env.iter().chain(&repo.env) {
@@ -817,7 +823,7 @@ deny = ["Bash(rm -rf *)"]
         let repo = &cfg.repos[0];
         let slot = Slot::new(&cfg, repo, 1);
         let socket = Path::new("/home/issuewright/signing/agent.sock");
-        let env = environment(&cfg, repo, &slot, "t", Some((socket, "ssh-ed25519 AAAA")));
+        let env = environment(&cfg, repo, &slot, Some((socket, "ssh-ed25519 AAAA")));
         assert_eq!(env["SSH_AUTH_SOCK"], "/home/issuewright/signing/agent.sock");
         assert_eq!(env["GIT_CONFIG_COUNT"], "3");
         let settings: Vec<(&str, &str)> = (0..3)
@@ -832,11 +838,45 @@ deny = ["Bash(rm -rf *)"]
         assert!(settings.contains(&("commit.gpgsign", "true")));
         // Without the agent, nothing tries to sign: the user's own key is
         // out of the sandbox's reach.
-        let env = environment(&cfg, repo, &slot, "t", None);
+        let env = environment(&cfg, repo, &slot, None);
         assert!(!env.contains_key("SSH_AUTH_SOCK"));
         assert_eq!(env["GIT_CONFIG_COUNT"], "1");
         assert_eq!(env["GIT_CONFIG_KEY_0"], "commit.gpgsign");
         assert_eq!(env["GIT_CONFIG_VALUE_0"], "false");
+    }
+
+    /// The token is in the slot's own gh config directory, never in the
+    /// environment, and no session can read another slot's.
+    #[test]
+    fn a_session_reads_only_its_own_token() {
+        let cfg: Config =
+            toml::from_str("[[repo]]\nname = \"a/b\"\nslots = 2\n[[repo]]\nname = \"c/d\"\n")
+                .unwrap();
+        let repo = &cfg.repos[0];
+        let slot = Slot::new(&cfg, repo, 1);
+        let env = environment(&cfg, repo, &slot, None);
+        assert!(!env.contains_key("GH_TOKEN"));
+        assert_eq!(env["GH_CONFIG_DIR"], slot.gh_config.to_string_lossy());
+
+        let s = settings(&cfg, repo, &slot, &H, Kind::Implement).unwrap();
+        let deny_read: Vec<&str> = s["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        let deny = s["permissions"]["deny"].to_string();
+        let own = slot.gh_config.to_string_lossy().into_owned();
+        assert!(!deny_read.contains(&own.as_str()));
+        assert!(!deny.contains(&format!("{own}\"")));
+        for other in [
+            crate::gh_config::dir(&cfg, repo, 2),
+            crate::gh_config::dir(&cfg, &cfg.repos[1], 1),
+        ] {
+            let other = other.to_string_lossy().into_owned();
+            assert!(deny_read.contains(&other.as_str()), "{other}");
+            assert!(deny.contains(&format!("Read(/{other}/**)")), "{other}");
+        }
     }
 
     #[test]

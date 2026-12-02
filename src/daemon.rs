@@ -635,6 +635,8 @@ impl Daemon {
     }
 
     fn cycle(&mut self) -> Result<Vec<SlotLock>> {
+        // First, so that a slow or failing poll doesn't let a token expire.
+        self.refresh_tokens();
         let mut snap = fetch_snapshot(&self.gh, &self.repos())?;
         self.move_review_labels_to_issues(&snap)?;
         if self.opts.mode == Mode::Interactive {
@@ -792,6 +794,45 @@ impl Daemon {
         Ok(())
     }
 
+    /// Replaces the token of every live session whose token is older than
+    /// [`crate::gh_config::REFRESH_AFTER`]. A reviewer's is an installation
+    /// token of the review app, which lasts an hour; a review can take
+    /// longer. A failure is logged, and the next poll tries again.
+    fn refresh_tokens(&self) {
+        let Ok(locks) = self.state.locks() else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        for lock in locks {
+            let Some(repo) = self.cfg.repo(&lock.repo) else {
+                continue;
+            };
+            let dir = crate::gh_config::dir(&self.cfg, repo, lock.slot);
+            if !crate::gh_config::is_stale(&dir, crate::gh_config::REFRESH_AFTER, now) {
+                continue;
+            }
+            let res = self
+                .token_for(lock.kind, repo)
+                .and_then(|t| crate::gh_config::write_token(&dir, &t));
+            if let Err(e) = res {
+                self.error(&format!("{}: couldn't refresh its token: {e:#}", lock.name));
+            }
+        }
+    }
+
+    /// The token a session of `kind` in `repo` gets: a reviewer acts as the
+    /// review app, so that its approval counts.
+    fn token_for(&self, kind: Kind, repo: &RepoConfig) -> Result<String> {
+        match kind {
+            Kind::Review => self
+                .app
+                .as_ref()
+                .context("reviews need review_app")?
+                .token(&repo.name),
+            Kind::Implement | Kind::EpicCheck => self.session_token(),
+        }
+    }
+
     /// The token the sessions get: `session.gh_token_command`, or issuewright's own.
     fn session_token(&self) -> Result<String> {
         let Some(cmd) = &self.cfg.session.gh_token_command else {
@@ -924,6 +965,12 @@ impl Daemon {
             prompt: &answered,
             issuewright: &issuewright,
         };
+        // The sandbox hides the other slots' token directories; each has to
+        // exist for that.
+        for d in crate::gh_config::all_dirs(&self.cfg) {
+            std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+        }
+        crate::gh_config::write_token(&slot.gh_config, l.gh_token)?;
         let settings = session::settings(&self.cfg, repo, slot, &hooks, kind)?;
         let settings_path =
             self.state
@@ -935,7 +982,7 @@ impl Daemon {
             .as_ref()
             .filter(|_| repo.signs(true))
             .map(|a| (a.socket.as_path(), a.public_key.as_str()));
-        let mut env = session::environment(&self.cfg, repo, slot, l.gh_token, signing);
+        let mut env = session::environment(&self.cfg, repo, slot, signing);
         // The key that lets this session, and only it, use `issuewright session …`.
         let key = session::new_session_id()?;
         crate::tools::write_record(&crate::tools::Record {
@@ -945,6 +992,7 @@ impl Daemon {
             dir: slot.dir.clone(),
             branch: l.branch.to_string(),
             kind,
+            gh_config: Some(slot.gh_config.clone()),
         })?;
         env.insert(crate::tools::KEY_ENV.into(), key);
         let system = (kind == Kind::Implement).then(|| crate::tools::system_prompt(&issuewright));
@@ -1667,12 +1715,7 @@ impl Daemon {
         pr: &PullRequest,
         prompt: impl FnOnce(&str, &ReviewedPr) -> String,
     ) -> Result<()> {
-        // The reviewer acts as the review app, so its approval counts.
-        let app_token = self
-            .app
-            .as_ref()
-            .context("reviews need review_app")?
-            .token(&repo.name)?;
+        let app_token = self.token_for(Kind::Review, repo)?;
         let index = self.free_slot(repo)?;
         let (slot, reset) = self.prepare_slot(repo, index, &pr.head_ref, false)?;
         let name = format!("{}-review", subject.r.short());
@@ -2439,7 +2482,8 @@ struct Launch<'a> {
     kind: Kind,
     name: &'a str,
     prompt: &'a str,
-    /// `GH_TOKEN` of the session.
+    /// The session's GitHub token, until [`Daemon::refresh_tokens`]
+    /// replaces it.
     gh_token: &'a str,
     /// The branch the slot was reset to.
     branch: &'a str,
