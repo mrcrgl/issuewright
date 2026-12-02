@@ -4,6 +4,8 @@ issuewright watches GitHub repositories for issues labeled `dispatch:ready`. For
 
 [docs/flow.md](docs/flow.md) shows the whole process and its decisions as diagrams.
 
+[skills/issuewright](skills/issuewright/SKILL.md) is a Claude Code skill for the agents that write and release the issues: what to hand to issuewright and what to keep, and how to write, link and label an issue so a session can finish it alone. Install it with `ln -s "$PWD/skills/issuewright" ~/.claude/skills/issuewright`.
+
 One session per issue keeps the context small. Every request in a long-lived session resends everything that session has seen, so work on many issues in one session gets expensive. With issuewright, the issue tracker is the only state shared between sessions.
 
 ## What this is, and isn't
