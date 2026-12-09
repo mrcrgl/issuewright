@@ -1140,31 +1140,9 @@ impl Daemon {
                 .or_insert_with(Utc::now);
             self.state.save_history(hist)?;
         }
-        let from = if reset.continued {
-            format!("continuing the existing remote branch `{}`", reset.branch)
-        } else {
-            format!(
-                "new branch `{}` from `{}`",
-                reset.branch, reset.default_branch
-            )
-        };
-        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
-        let conversation = if resuming {
-            "\n- Conversation: resumed the session that asked the question here, to carry on with the answer"
-        } else {
-            ""
-        };
         self.gh.comment(
             issue.r(),
-            &format!(
-                "issuewright claimed this issue.\n\n- Mode: {}\n- Slot: {} {index} on `{}`\n- Branch: {from}\n- Session: tmux \
-                 `{}:{name}`, Remote Control name `{name}`{conversation}\n- Log: `{}`",
-                self.opts.mode,
-                repo.short(),
-                host.trim(),
-                self.cfg.tmux_session,
-                self.log_path.display()
-            ),
+            &claim_comment(self.opts.mode, repo.short(), index, &reset, resuming),
         )?;
         self.log(&format!(
             "{name}: claimed, slot {index}, window {window}, branch {}{}",
@@ -2871,6 +2849,35 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// The comment posted on an issue when it is claimed. It goes to GitHub,
+/// often to public repositories, so it says nothing about the host that
+/// runs issuewright: no hostname, tmux session or log path. Those are in
+/// the daemon's own log and `issuewright status`.
+fn claim_comment(
+    mode: Mode,
+    repo: &str,
+    index: usize,
+    reset: &slots::Reset,
+    resuming: bool,
+) -> String {
+    let from = if reset.continued {
+        format!("continuing the existing remote branch `{}`", reset.branch)
+    } else {
+        format!(
+            "new branch `{}` from `{}`",
+            reset.branch, reset.default_branch
+        )
+    };
+    let conversation = if resuming {
+        "\n- Conversation: resumed the session that asked the question here, to carry on with the answer"
+    } else {
+        ""
+    };
+    format!(
+        "issuewright claimed this issue.\n\n- Mode: {mode}\n- Slot: {repo} {index}\n- Branch: {from}{conversation}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2892,6 +2899,45 @@ mod tests {
             native_blockers: vec![],
             body_blockers: vec![],
         }
+    }
+
+    #[test]
+    fn claim_comment_names_slot_and_branch_but_not_the_host() {
+        let reset = slots::Reset {
+            branch: "fix/7-x".into(),
+            continued: false,
+            default_branch: "main".into(),
+        };
+        let c = claim_comment(Mode::Interactive, "app", 2, &reset, false);
+        assert!(c.starts_with("issuewright claimed this issue."));
+        assert!(c.contains("- Mode: interactive"));
+        assert!(c.contains("- Slot: app 2"));
+        assert!(c.contains("new branch `fix/7-x` from `main`"));
+        assert!(!c.contains("Conversation"));
+        let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+        let host = host.trim();
+        for leak in [
+            "tmux",
+            "Remote Control",
+            "Log:",
+            "/etc",
+            "/mnt",
+            "/home",
+            " on `",
+        ] {
+            assert!(!c.contains(leak), "{leak:?} in {c}");
+        }
+        if !host.is_empty() {
+            assert!(!c.contains(host), "hostname in {c}");
+        }
+
+        let reset = slots::Reset {
+            continued: true,
+            ..reset
+        };
+        let c = claim_comment(Mode::Interactive, "app", 2, &reset, true);
+        assert!(c.contains("continuing the existing remote branch `fix/7-x`"));
+        assert!(c.contains("- Conversation: resumed"));
     }
 
     #[test]
