@@ -16,7 +16,8 @@ An issuewright session:
 - **runs in a sandbox.** It can't reach production, internal hosts or ssh. It can't read `~/.ssh`, `~/.kube`, cloud credentials or other secrets. Its network reaches only GitHub, the package registries and the domains configured for that repository.
 - **can't merge.** Only issuewright merges, after its own reviewer approves. Where `auto_merge` is off, a person merges.
 - **opens exactly one PR,** which closes exactly one issue.
-- **asks instead of guessing.** A decision the issue leaves open, a dependency the issue doesn't declare, or a step that needs production all send the issue back with `dispatch:needs-input` and a comment.
+- **asks instead of guessing.** A decision the issue leaves open, a dependency that has no issue yet, or a step that needs production all send the issue back with `dispatch:needs-input` and a comment.
+- **waits for blockers it finds.** A dependency the issue doesn't declare but that is an open issue already: the session pushes its work, records that issue as a blocker, comments why and sets `dispatch:ready` again. issuewright resumes it on the same branch once the blocker is done; nothing to do for you, unless the blocker is one you keep for yourself.
 
 | Delegate to issuewright | Keep for yourself |
 |---|---|

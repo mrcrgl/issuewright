@@ -1,7 +1,7 @@
 //! What a spawned session gets: its settings file (sandbox, deny rules,
 //! notification hook), its environment, its prompt, and its command line.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -73,16 +73,116 @@ pub fn last_input(dir: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
     last_input_in(&String::from_utf8_lossy(&buf))
 }
 
-/// The newest `user` entry's time in transcript lines; a line cut off at the
-/// start of the tail doesn't parse and is skipped.
+/// The newest input's time in transcript lines; a line cut off at the start
+/// of the tail doesn't parse and is skipped.
 fn last_input_in(lines: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     lines.lines().rev().find_map(|l| {
         let v: Value = serde_json::from_str(l).ok()?;
-        if v.get("type")?.as_str()? != "user" {
+        if !is_input(&v) {
             return None;
         }
         v.get("timestamp")?.as_str()?.parse().ok()
     })
+}
+
+/// Whether a transcript entry is someone's input: a `user` entry that is
+/// neither a tool's result, nor a note Claude Code adds itself (`isMeta`),
+/// nor a background task or agent reporting back. Those are `user` entries
+/// too, but nobody typed them.
+fn is_input(v: &Value) -> bool {
+    if v.get("type").and_then(Value::as_str) != Some("user")
+        || v.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || v.get("toolUseResult").is_some()
+    {
+        return false;
+    }
+    let typed = |t: &str| {
+        let t = t.trim_start();
+        !t.starts_with("<task-notification>") && !t.starts_with("<agent-message")
+    };
+    match v.pointer("/message/content") {
+        Some(Value::String(s)) => typed(s),
+        Some(Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(Value::as_str) == Some("text")
+                && b.get("text").and_then(Value::as_str).is_some_and(typed)
+        }),
+        _ => false,
+    }
+}
+
+/// The background tasks of a session that are still running, by id, from its
+/// transcript: shells (`run_in_background`) and background agents started or
+/// resumed, minus those a `<task-notification>` reported ended. Until they
+/// end, the session isn't waiting for anyone: Claude Code starts a new turn
+/// when one reports back.
+pub fn running_background_tasks(transcript: &str) -> BTreeSet<String> {
+    let mut running = BTreeSet::new();
+    for line in transcript.lines() {
+        let started = line.contains("\"backgroundTaskId\"")
+            || line.contains("\"async_launched\"")
+            || line.contains("\"resumedAgentId\"");
+        let reported = line.contains("<task-notification>");
+        if !started && !reported {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        // A queued notification hasn't reached the session yet, and a
+        // request blob repeats what the transcript already holds.
+        if matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("queue-operation" | "api-request-blob")
+        ) {
+            continue;
+        }
+        if let Some(r) = v.get("toolUseResult") {
+            let id = |k: &str| r.get(k).and_then(Value::as_str);
+            let launched = r.get("status").and_then(Value::as_str) == Some("async_launched");
+            for id in [
+                id("backgroundTaskId"),
+                launched.then(|| id("agentId")).flatten(),
+                id("resumedAgentId"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                running.insert(id.to_string());
+            }
+        }
+        if reported {
+            for (id, status) in task_notifications(line) {
+                if matches!(status, "completed" | "failed" | "killed" | "stopped") {
+                    running.remove(id);
+                }
+            }
+        }
+    }
+    running
+}
+
+/// Each `<task-notification>` in `text`: its task id and status.
+fn task_notifications(text: &str) -> Vec<(&str, &str)> {
+    let between = |s: &str, open: &str, close: &str| -> Option<(usize, usize)> {
+        let a = s.find(open)? + open.len();
+        let b = a + s[a..].find(close)?;
+        Some((a, b))
+    };
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<task-notification>") {
+        rest = &rest[i + "<task-notification>".len()..];
+        let end = rest.find("</task-notification>").unwrap_or(rest.len());
+        let n = &rest[..end];
+        if let (Some((a, b)), Some((c, d))) = (
+            between(n, "<task-id>", "</task-id>"),
+            between(n, "<status>", "</status>"),
+        ) {
+            out.push((&n[a..b], &n[c..d]));
+        }
+        rest = &rest[end..];
+    }
+    out
 }
 
 /// Copies session `id`'s transcript from the slot directory `from` to `to`,
@@ -1016,6 +1116,52 @@ deny = ["Bash(rm -rf *)"]
             Some("2026-11-23T10:05:46+00:00".into())
         );
         assert_eq!(last_input_in("not json\n"), None);
+    }
+
+    #[test]
+    fn tool_results_and_task_reports_are_not_input() {
+        let lines = concat!(
+            r#"{"type":"user","timestamp":"2026-11-23T10:05:46.000Z","message":{"content":[{"type":"text","text":"go on"}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-11-23T10:06:00.000Z","toolUseResult":{"stdout":""},"message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+            "\n",
+            r#"{"type":"user","timestamp":"2026-11-23T10:07:00.000Z","message":{"content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n</task-notification>"}}"#,
+            "\n",
+            r#"{"type":"user","isMeta":true,"timestamp":"2026-11-23T10:08:00.000Z","message":{"content":"<agent-message from=\"a1\">done</agent-message>"}}"#,
+            "\n",
+        );
+        assert_eq!(
+            last_input_in(lines).map(|t| t.to_rfc3339()),
+            Some("2026-11-23T10:05:46+00:00".into())
+        );
+    }
+
+    #[test]
+    fn background_tasks_run_until_reported_ended() {
+        let shell = |id: &str| {
+            format!(
+                r#"{{"type":"user","toolUseResult":{{"stdout":"","backgroundTaskId":"{id}"}},"message":{{"content":[{{"type":"tool_result","content":"Command running in background with ID: {id}."}}]}}}}"#
+            )
+        };
+        let agent = r#"{"type":"user","toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a1"},"message":{"content":[]}}"#;
+        let note = |id: &str, status: &str| {
+            format!(
+                r#"{{"type":"user","message":{{"content":"<task-notification>\n<task-id>{id}</task-id>\n<status>{status}</status>\n</task-notification>"}}}}"#
+            )
+        };
+        let queued = r#"{"type":"queue-operation","operation":"enqueue","content":"<task-notification>\n<task-id>b2</task-id>\n<status>completed</status>\n</task-notification>"}"#;
+        let attached = r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>"}}"#;
+        let resumed = r#"{"type":"user","toolUseResult":{"success":true,"resumedAgentId":"a1"},"message":{"content":[]}}"#;
+
+        let set = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<BTreeSet<_>>();
+        let t = [shell("b1"), shell("b2"), agent.into(), note("b1", "failed")].join("\n");
+        assert_eq!(running_background_tasks(&t), set(&["a1", "b2"]));
+        // Only queued: it hasn't reached the session yet.
+        let t = [t, queued.into(), attached.into()].join("\n");
+        assert_eq!(running_background_tasks(&t), set(&["b2"]));
+        let t = [t, note("b2", "killed"), resumed.into()].join("\n");
+        assert_eq!(running_background_tasks(&t), set(&["a1"]));
+        assert!(running_background_tasks("not json\n").is_empty());
     }
 
     #[test]
