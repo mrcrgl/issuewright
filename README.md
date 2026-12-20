@@ -152,16 +152,16 @@ in the slot. Remote Control is on from the start, so the session appears under t
 
 The slot is freed when the `claude` process exits. An interactive `claude` doesn't exit on its own, so every session gets a `Stop` hook (`issuewright stop-hook`) that runs after each of its turns. It looks up the session's issue (or the PR a reviewer reviews) on GitHub, and once the session's part is over, it closes the session's window:
 
-- implementing and epic-check sessions: the issue left `dispatch:running` (it went to `dispatch:ci` with the PR up, or to `dispatch:needs-input`, or was split), or was closed;
+- implementing and epic-check sessions: the issue left `dispatch:running` (it went to `dispatch:ci` with the PR up, to `dispatch:needs-input`, back to `dispatch:ready` to wait for a blocker it recorded, or was split), or was closed;
 - reviewer sessions: the verdict is set (`dispatch:approved`, `dispatch:changes-requested` or `dispatch:needs-input`), or the subject left `dispatch:review` or was closed.
 
 The next poll frees the slot. The conversation stays resumable with `claude --resume` in the slot's directory. If the hook can't decide (GitHub unreachable, for example), the window stays open and the rules below still close it: `issuewright status` lists such a session as "done, waiting to be closed", and with `close_done_after_secs`, issuewright closes the window itself that long after the issue reached `dispatch:ci` or `dispatch:review` (or closed). A session whose issue is closed (its PR merged with `Closes #N`, or closed by hand), or was split into sub-issues, has nothing left to do: issuewright closes its window at the next poll, without a grace period and whether `close_done_after_secs` is set or not. If a session ends while its issue is still `dispatch:running`, issuewright sets `dispatch:needs-input` and comments.
 
 ### Unanswered questions
 
-A session that asks you something holds its slot until you answer. A turn that ends while the session still has work means it's waiting for you: its `Stop` hook marks the slot as waiting, and a `UserPromptSubmit` hook (`issuewright prompt-hook`) clears the mark when anyone answers, in the terminal or the Claude app. Input the hook doesn't see, such as a `!` shell command typed into the session, restarts the wait too: issuewright reads the newest `user` entry of the session's transcript. `issuewright watch` shows such a session as "asks you".
+A session that asks you something holds its slot until you answer. A turn that ends while the session still has work means it's waiting for you: its `Stop` hook marks the slot as waiting, and a `UserPromptSubmit` hook (`issuewright prompt-hook`) clears the mark when anyone answers, in the terminal or the Claude app. A turn that ends while one of the session's background shells or agents still runs is not a wait: the hook reads the session's transcript, sets no mark (and clears an old one), and Claude Code starts the next turn when the task reports back. Input the hook doesn't see, such as a `!` shell command typed into the session, restarts the wait too: issuewright reads the newest input in the session's transcript, which tool results and background tasks reporting back are not. `issuewright watch` shows such a session as "asks you".
 
-In interactive mode a session asks here first for everything it would otherwise hand back at once: a decision, a dependency the issue doesn't declare, a CI failure it didn't cause and a re-run won't clear, a rebase conflict that needs a decision. It comments its findings on the issue and waits. Only when nobody answers does the timeout move the question to GitHub.
+In interactive mode a session asks here first for everything it would otherwise hand back at once: a decision, a dependency the issue doesn't declare and that has no issue yet, a CI failure it didn't cause and a re-run won't clear, a rebase conflict that needs a decision. It comments its findings on the issue and waits. Only when nobody answers does the timeout move the question to GitHub.
 
 When nobody answers within `question_timeout_secs` (default 900; 0 waits forever), issuewright types a message into the session: commit and push the work worth keeping, write the question as a comment on the issue with everything needed to answer it, set `dispatch:needs-input`, and stop. The Stop hook then closes the window, and the slot is free for other work.
 
@@ -333,7 +333,8 @@ The built-in prompt is [`src/prompt.md`](src/prompt.md). Replace it with `prompt
 - follow the repository's own rules;
 - build and test only what the change affects;
 - push with a plain `git push`, open a PR with `Closes #N`, comment, set `dispatch:ci` and exit without waiting for CI; when issuewright resumes it with failed checks, fix them (up to three rounds) and set `dispatch:ci` again;
-- if it finds an undeclared dependency, or a step that needs production, comment on the issue and set `dispatch:needs-input` instead.
+- if it finds an undeclared dependency that is an open issue already, push its work so far, record that issue as a blocker (GitHub's blocked-by link), comment why, and set `dispatch:ready` again: issuewright starts nothing for the issue until the blocker is done, and the next session continues on the branch;
+- if the dependency has no issue yet, depends on this issue in turn, or a step needs production, comment on the issue and set `dispatch:needs-input` instead.
 
 ## State and recovery
 

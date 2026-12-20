@@ -12,8 +12,11 @@
 //! A turn that ends while the session still has work means it waits for an
 //! answer (interactive mode). The hook then marks the slot as waiting, and the
 //! `UserPromptSubmit` hook clears the mark once anyone answers; issuewright uses the
-//! mark for `question_timeout_secs`, and `issuewright watch` shows it.
+//! mark for `question_timeout_secs`, and `issuewright watch` shows it. A turn that
+//! ends while one of the session's background shells or agents still runs is
+//! not such a wait: the session goes on when the task reports back.
 
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -22,6 +25,7 @@ use crate::config::Config;
 use crate::daemon::log_line;
 use crate::github::Gh;
 use crate::model::*;
+use crate::session;
 use crate::state::{Kind, Mode, State, Waiting};
 use crate::tmux;
 
@@ -98,6 +102,12 @@ pub fn run(cfg: &Config, repo: &str, slot: usize) -> Result<()> {
         .with_context(|| format!("{} not found", lock.issue))?;
     let Some(why) = finished(lock.kind, open, &labels) else {
         if lock.mode == Mode::Interactive {
+            // A turn that ended while a background shell or agent still runs
+            // waits for that task, not for a person: Claude Code starts the
+            // next turn when it reports back.
+            if !running_background_tasks().is_empty() {
+                return state.clear_waiting(repo, slot);
+            }
             let since = state.waiting(repo, slot).map(|w| w.since);
             if !since.is_some_and(|t| t >= lock.started_at) {
                 state.set_waiting(
@@ -117,6 +127,20 @@ pub fn run(cfg: &Config, repo: &str, slot: usize) -> Result<()> {
         &format!("{}: finished ({why}), the session exits", lock.name),
     );
     tmux::kill_window(window)
+}
+
+/// The session's background tasks still running, from the transcript whose
+/// path Claude Code passes the hook on stdin (`transcript_path`). None when
+/// there is no transcript to read.
+fn running_background_tasks() -> std::collections::BTreeSet<String> {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    serde_json::from_str::<serde_json::Value>(&input)
+        .ok()
+        .and_then(|v| Some(v.get("transcript_path")?.as_str()?.to_string()))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| session::running_background_tasks(&t))
+        .unwrap_or_default()
 }
 
 /// `issuewright prompt-hook`: someone answered the session in `repo`'s `slot`.
