@@ -123,11 +123,17 @@ mod tests {
     #[test]
     fn a_missing_or_old_token_is_stale() {
         let d = tmp("stale");
-        let now = SystemTime::now();
-        assert!(is_stale(&d, REFRESH_AFTER, now));
+        assert!(is_stale(&d, REFRESH_AFTER, SystemTime::now()));
         write_token(&d, "ghs_x").unwrap();
-        assert!(!is_stale(&d, REFRESH_AFTER, now));
-        assert!(is_stale(&d, REFRESH_AFTER, now + REFRESH_AFTER));
+        // Measure from the file's own time: a clock read before the write
+        // can be earlier than the mtime the filesystem gives it.
+        let written = std::fs::metadata(d.join(HOSTS))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(!is_stale(&d, REFRESH_AFTER, written));
+        assert!(!is_stale(&d, REFRESH_AFTER, SystemTime::now()));
+        assert!(is_stale(&d, REFRESH_AFTER, written + REFRESH_AFTER));
         std::fs::remove_dir_all(&d).ok();
     }
 
