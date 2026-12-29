@@ -1,7 +1,7 @@
 //! GitHub through the `gh` CLI: the issue snapshot (GraphQL), labels and
 //! comments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -269,8 +269,8 @@ impl Gh {
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state
         contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { name conclusion detailsUrl }
-          ... on StatusContext { context state targetUrl }
+          ... on CheckRun { id name status conclusion detailsUrl }
+          ... on StatusContext { id context state targetUrl }
         } }
       } } } }
     }
@@ -782,12 +782,22 @@ pub struct Checks {
     pub state: Option<String>,
     /// The failed checks, as `name: url`.
     pub failed: Vec<String>,
+    /// The node IDs of the failed checks. A re-run gets new ones, so they tell
+    /// a new failure from one already seen.
+    pub failed_ids: BTreeSet<String>,
+    /// Some check hasn't finished. The rollup can be red already.
+    pub running: bool,
 }
 
 pub fn parse_checks(commit: &Value) -> Option<Checks> {
     let head_sha = str_at(commit, &["oid"])?.to_string();
     let rollup = &commit["statusCheckRollup"];
-    let failed = nodes(rollup, "contexts")
+    let contexts = nodes(rollup, "contexts");
+    let running = contexts.iter().any(|c| match str_at(c, &["__typename"]) {
+        Some("CheckRun") => str_at(c, &["status"]).is_some_and(|s| s != "COMPLETED"),
+        _ => matches!(str_at(c, &["state"]), Some("PENDING" | "EXPECTED")),
+    });
+    let (failed, failed_ids) = contexts
         .iter()
         .filter_map(|c| {
             let (name, bad, url) = match str_at(c, &["__typename"]) {
@@ -812,13 +822,19 @@ pub fn parse_checks(commit: &Value) -> Option<Checks> {
                 ),
                 _ => return None,
             };
-            bad.then(|| format!("{name}: {}", url.unwrap_or("(no link)")))
+            bad.then(|| {
+                let shown = format!("{name}: {}", url.unwrap_or("(no link)"));
+                let id = str_at(c, &["id"]).map_or_else(|| shown.clone(), String::from);
+                (shown, id)
+            })
         })
-        .collect();
+        .unzip();
     Some(Checks {
         head_sha,
         state: str_at(rollup, &["state"]).map(String::from),
         failed,
+        failed_ids,
+        running,
     })
 }
 
@@ -1214,17 +1230,28 @@ mod tests {
         let commit = json!({
             "oid": "abc",
             "statusCheckRollup": { "state": "FAILURE", "contexts": { "nodes": [
-                { "__typename": "CheckRun", "name": "test", "conclusion": "SUCCESS", "detailsUrl": "u1" },
-                { "__typename": "CheckRun", "name": "lint", "conclusion": "FAILURE", "detailsUrl": "u2" },
-                { "__typename": "CheckRun", "name": "slow", "conclusion": "TIMED_OUT", "detailsUrl": null },
-                { "__typename": "StatusContext", "context": "ext", "state": "ERROR", "targetUrl": "u4" },
-                { "__typename": "CheckRun", "name": "skip", "conclusion": "SKIPPED", "detailsUrl": "u5" }
+                { "__typename": "CheckRun", "id": "c1", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "u1" },
+                { "__typename": "CheckRun", "id": "c2", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "u2" },
+                { "__typename": "CheckRun", "id": "c3", "name": "slow", "status": "COMPLETED", "conclusion": "TIMED_OUT", "detailsUrl": null },
+                { "__typename": "StatusContext", "id": "s4", "context": "ext", "state": "ERROR", "targetUrl": "u4" },
+                { "__typename": "CheckRun", "id": "c5", "name": "skip", "status": "COMPLETED", "conclusion": "SKIPPED", "detailsUrl": "u5" }
             ] } }
         });
         let c = parse_checks(&commit).unwrap();
         assert_eq!(c.head_sha, "abc");
         assert_eq!(c.state.as_deref(), Some("FAILURE"));
         assert_eq!(c.failed, ["lint: u2", "slow: (no link)", "ext: u4"]);
+        assert!(c.failed_ids.iter().eq(["c2", "c3", "s4"]));
+        assert!(!c.running);
+        // One check failed while another one still runs.
+        let mut busy = commit.clone();
+        busy["statusCheckRollup"]["contexts"]["nodes"][0] = json!({
+            "__typename": "CheckRun", "id": "c6", "name": "test", "status": "IN_PROGRESS",
+            "conclusion": null, "detailsUrl": "u6"
+        });
+        let busy = parse_checks(&busy).unwrap();
+        assert!(busy.running);
+        assert_eq!(busy.failed_ids, c.failed_ids);
         let none = parse_checks(&json!({ "oid": "def", "statusCheckRollup": null })).unwrap();
         assert_eq!((none.state, none.failed.len()), (None, 0));
     }
