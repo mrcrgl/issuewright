@@ -4,7 +4,6 @@
 //! protection accepts has to come from another identity.
 
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -12,6 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::ReviewAppConfig;
+use crate::http;
 
 const API: &str = "https://api.github.com";
 
@@ -40,10 +40,7 @@ impl ReviewApp {
         let pem = read_key(cfg)?;
         let key = EncodingKey::from_rsa_pem(pem.as_bytes())
             .context("review_app: the private key is not an RSA PEM key")?;
-        let http = ureq::AgentBuilder::new()
-            .timeout(Duration::from_secs(30))
-            .user_agent("issuewright")
-            .build();
+        let http = crate::http::agent();
         let mut app = Self {
             app_id: cfg.app_id,
             key,
@@ -100,15 +97,14 @@ impl ReviewApp {
             .installation(repo)?
             .with_context(|| format!("the review app isn't installed on {repo}"))?;
         let name = repo.rsplit('/').next().unwrap_or(repo);
-        let resp = self
-            .http
-            .post(&format!("{API}/app/installations/{id}/access_tokens"))
-            .set("Authorization", &format!("Bearer {}", self.jwt()?))
-            .set("Accept", "application/vnd.github+json")
-            .send_json(json!({ "repositories": [name] }))
-            .map_err(http_error)
-            .with_context(|| format!("creating an installation token for {repo}"))?;
-        let v: Value = resp.into_json()?;
+        let v = http::json(
+            self.http
+                .post(format!("{API}/app/installations/{id}/access_tokens"))
+                .header("Authorization", &format!("Bearer {}", self.jwt()?))
+                .header("Accept", "application/vnd.github+json")
+                .send_json(json!({ "repositories": [name] })),
+        )
+        .with_context(|| format!("creating an installation token for {repo}"))?;
         Ok(v["token"]
             .as_str()
             .context("no token in the response")?
@@ -117,27 +113,14 @@ impl ReviewApp {
 
     /// GET with the app's JWT. `None` on 404.
     fn get(&self, path: &str, jwt: &str) -> Result<Option<Value>> {
-        match self
-            .http
-            .get(&format!("{API}{path}"))
-            .set("Authorization", &format!("Bearer {jwt}"))
-            .set("Accept", "application/vnd.github+json")
-            .call()
-        {
-            Ok(r) => Ok(Some(r.into_json()?)),
-            Err(ureq::Error::Status(404, _)) => Ok(None),
-            Err(e) => Err(http_error(e)).with_context(|| format!("GET {path}")),
-        }
-    }
-}
-
-fn http_error(e: ureq::Error) -> anyhow::Error {
-    match e {
-        ureq::Error::Status(code, r) => {
-            let body = r.into_string().unwrap_or_default();
-            anyhow::anyhow!("HTTP {code}: {}", body.trim())
-        }
-        other => other.into(),
+        http::json_or_404(
+            self.http
+                .get(format!("{API}{path}"))
+                .header("Authorization", &format!("Bearer {jwt}"))
+                .header("Accept", "application/vnd.github+json")
+                .call(),
+        )
+        .with_context(|| format!("GET {path}"))
     }
 }
 
