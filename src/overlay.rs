@@ -149,11 +149,13 @@ fn buttons(d: &IssueDetails, q: Option<&Question>, ctx: &Context) -> Vec<Button>
         if blocked {
             acts.push((format!("unpark: remove {STATUS_BLOCKED}"), Act::Unpark));
         }
-        if d.has_label(NEEDS_INPUT) {
-            acts.push((
-                "write a comment: send it alone, or block or release with it".into(),
-                Act::Write,
-            ));
+        let write = (write_label(d, ctx), Act::Write);
+        let waits = d.has_label(NEEDS_INPUT);
+        if waits {
+            // The way to answer in your own words.
+            acts.push(write.clone());
+        }
+        if waits {
             if !d.is_pr && q.is_none() {
                 acts.push((
                     format!("release: swap {NEEDS_INPUT} for {READY}, once you answered"),
@@ -195,6 +197,9 @@ fn buttons(d: &IssueDetails, q: Option<&Question>, ctx: &Context) -> Vec<Button>
         }
         if !dispatched && !epic && !d.is_pr {
             acts.push(("close as not planned".into(), Act::Close("not_planned")));
+        }
+        if !waits {
+            acts.push(write);
         }
     }
     for (r, what) in &ctx.related {
@@ -238,7 +243,7 @@ fn run(
             let c = q
                 .and_then(|q| q.choices.get(*i))
                 .context("no such option")?;
-            let id = &d.last_comment.as_ref().context("no comment to answer")?.id;
+            let id = &d.last_comment().context("no comment to answer")?.id;
             gh.answer(r, id, &c.answer())?;
             Ok(format!(
                 "answered {} with {} and released it",
@@ -292,14 +297,15 @@ fn run(
                     Ok(format!("commented on {n} and blocked it"))
                 }
                 After::Release => {
-                    match &d.last_comment {
+                    match d.last_comment() {
                         // Refuses when the issue moved on since it was read.
-                        Some(c) => gh.answer(r, &c.id, body)?,
-                        None => {
+                        Some(c) if d.has_label(NEEDS_INPUT) => gh.answer(r, &c.id, body)?,
+                        _ => {
                             gh.comment(r, body)?;
-                            gh.edit_labels(r, &[READY], &[NEEDS_INPUT]).with_context(|| {
-                                format!("the comment is on {n}, but swapping {NEEDS_INPUT} for {READY} failed")
-                            })?;
+                            gh.edit_labels(r, &[READY], &[NEEDS_INPUT])
+                                .with_context(|| {
+                                    format!("the comment is on {n}, but labeling it {READY} failed")
+                                })?;
                         }
                     }
                     Ok(format!("commented on {n} and released it"))
@@ -310,22 +316,49 @@ fn run(
     }
 }
 
-/// The ways to send a comment on `d`.
-fn sends(d: &IssueDetails) -> Vec<(String, After)> {
+/// The ways to send a comment on `d`: alone, and with what moves it on.
+fn sends(d: &IssueDetails, ctx: &Context) -> Vec<(String, After)> {
     let mut out = vec![("comment".to_string(), After::Nothing)];
-    if !d.has_label(STATUS_BLOCKED) {
+    let blocked = d.has_label(STATUS_BLOCKED);
+    if !blocked {
         out.push((
             format!("comment + block: add {STATUS_BLOCKED}"),
             After::Block,
         ));
     }
-    if d.has_label(NEEDS_INPUT) && !d.is_pr {
+    let dispatched = ALL_LABELS.iter().any(|l| d.has_label(l));
+    if !d.is_pr && d.has_label(NEEDS_INPUT) {
         out.push((
             format!("comment + release: swap {NEEDS_INPUT} for {READY}"),
             After::Release,
         ));
+    } else if !d.is_pr && !dispatched && !blocked && d.sub_total == 0 && ctx.watched {
+        out.push((
+            format!("comment + release: label it {READY}, issuewright starts it"),
+            After::Release,
+        ));
     }
     out
+}
+
+/// The button that opens the editor, saying what a comment can come with.
+fn write_label(d: &IssueDetails, ctx: &Context) -> String {
+    let with: Vec<&str> = sends(d, ctx)
+        .iter()
+        .filter_map(|(_, a)| match a {
+            After::Nothing => None,
+            After::Block => Some("block"),
+            After::Release => Some("release"),
+        })
+        .collect();
+    if with.is_empty() {
+        "write a comment".into()
+    } else {
+        format!(
+            "write a comment: send it alone, or {} with it",
+            with.join(" or ")
+        )
+    }
 }
 
 impl Draft {
@@ -423,8 +456,7 @@ impl Overlay {
                 None => {}
                 Some(Ok(details)) => {
                     let question = details
-                        .last_comment
-                        .as_ref()
+                        .last_comment()
                         .filter(|_| details.open && details.has_label(NEEDS_INPUT))
                         .and_then(|c| question::parse(&c.body));
                     let buttons = buttons(&details, question.as_ref(), &self.ctx);
@@ -555,7 +587,7 @@ impl Overlay {
             KeyCode::PageUp => return self.scroll_by(-(self.page as isize)),
             _ => {}
         }
-        let sends = sends(&shown.details);
+        let sends = sends(&shown.details, &self.ctx);
         let d = &mut self.draft;
         let Some(pick) = d.send else {
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -680,7 +712,7 @@ impl Overlay {
                 head.extend(header(&s.details, width));
                 body(&mut text, s, width, section);
                 let (lines, focus) = if self.draft.open {
-                    self.draft.lines(&sends(&s.details), width)
+                    self.draft.lines(&sends(&s.details, &self.ctx), width)
                 } else {
                     let lines = button_lines(&s.buttons, self.pick, width);
                     let focus = self.pick.map_or(0, |p| button_row(&lines, p));
@@ -840,7 +872,7 @@ fn body(
     section: impl Fn(&mut Vec<Line<'static>>, &str),
 ) {
     let d = &s.details;
-    if let Some(c) = &d.last_comment {
+    if let Some(c) = d.last_comment() {
         let title = if s.question.is_some() {
             "Question"
         } else if d.has_label(NEEDS_INPUT) {
@@ -878,6 +910,27 @@ fn body(
         text.push(Line::styled("no description", dim()));
     } else {
         text.extend(wrap(&b, width).into_iter().map(Line::from));
+    }
+    // The latest is shown above.
+    let earlier = &d.comments[..d.comments.len().saturating_sub(1)];
+    if !earlier.is_empty() {
+        let older = d.comment_count.saturating_sub(d.comments.len() as u64);
+        section(text, &format!("Earlier comments ({})", d.comment_count - 1));
+        if older > 0 {
+            text.push(Line::styled(
+                format!("… {older} older on GitHub (o)"),
+                dim(),
+            ));
+        }
+        for c in earlier {
+            text.push(Line::default());
+            text.push(Line::styled(
+                format!("{} · {} ago", c.author, crate::watch::ago(c.created_at)),
+                Style::new().bold(),
+            ));
+            let b = question::plain(&c.body);
+            text.extend(wrap(&b, width).into_iter().map(Line::from));
+        }
     }
     if !d.sub_issues.is_empty() {
         section(
@@ -988,12 +1041,16 @@ mod tests {
             author: "me".into(),
             created_at: None,
             labels: labels.iter().map(|l| l.to_string()).collect(),
-            last_comment: comment.map(|b| Comment {
-                id: "c1".into(),
-                author: "bot".into(),
-                body: b.into(),
-                created_at: jiff::Timestamp::now(),
-            }),
+            comments: comment
+                .map(|b| Comment {
+                    id: "c1".into(),
+                    author: "bot".into(),
+                    body: b.into(),
+                    created_at: jiff::Timestamp::now(),
+                })
+                .into_iter()
+                .collect(),
+            comment_count: comment.is_some() as u64,
             sub_issues: vec![],
             sub_total: 0,
             sub_closed: 0,
@@ -1214,7 +1271,10 @@ mod tests {
         let mut d = details(&[NEEDS_INPUT, STATUS_BLOCKED], None);
         d.is_pr = true;
         assert_eq!(
-            sends(&d).into_iter().map(|(_, a)| a).collect::<Vec<_>>(),
+            sends(&d, &Context::default())
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect::<Vec<_>>(),
             [After::Nothing]
         );
     }
@@ -1227,13 +1287,16 @@ mod tests {
         };
         // Open without a dispatch label.
         let o = overlay_with(details(&[], None), watched.clone());
-        assert_eq!(acts(&o), [Act::Release, Act::Close("not_planned")]);
+        assert_eq!(
+            acts(&o),
+            [Act::Release, Act::Close("not_planned"), Act::Write]
+        );
         // Parked.
         let o = overlay_with(details(&[STATUS_BLOCKED, READY], None), watched.clone());
-        assert_eq!(acts(&o), [Act::Unpark]);
+        assert_eq!(acts(&o), [Act::Unpark, Act::Write]);
         // In a repository issuewright doesn't watch, releasing starts nothing.
         let o = overlay_with(details(&[], None), Context::default());
-        assert_eq!(acts(&o), [Act::Close("not_planned")]);
+        assert_eq!(acts(&o), [Act::Close("not_planned"), Act::Write]);
         // A closed issue.
         let mut d = details(&[], None);
         d.open = false;
@@ -1258,7 +1321,7 @@ mod tests {
             Some(Act::Merge)
         );
         // With auto_merge, issuewright merges.
-        assert_eq!(acts(&overlay_with(d, Context::default())), []);
+        assert_eq!(acts(&overlay_with(d, Context::default())), [Act::Write]);
     }
 
     #[test]
@@ -1273,7 +1336,7 @@ mod tests {
             labels: vec![],
         }];
         let mut o = overlay_with(d, Context::default());
-        assert_eq!(acts(&o), [Act::Close("completed")]);
+        assert_eq!(acts(&o), [Act::Close("completed"), Act::Write]);
         let s = screen(&mut o);
         assert!(
             s.contains("2/2 sub-issues done") && s.contains("✓ #5 first part"),
@@ -1295,8 +1358,8 @@ mod tests {
             s.contains("Why it waits") && s.contains("waits on a#3"),
             "{s}"
         );
-        assert!(s.contains("[ 1 ] → a#3 unblock"), "{s}");
-        press(&mut o, KeyCode::Char('1'), Ok("x".into()));
+        assert!(s.contains("[ 2 ] → a#3 unblock"), "{s}");
+        press(&mut o, KeyCode::Char('2'), Ok("x".into()));
         let (out, sent) = press(&mut o, KeyCode::Enter, Ok("x".into()));
         assert_eq!((out, sent), (Outcome::Open(IssueRef::new("o/a", 3)), None));
     }
@@ -1314,5 +1377,70 @@ mod tests {
         }
         let s = screen(&mut o);
         assert!(s.contains("The body.") && s.contains("[ B ]"), "{s}");
+    }
+
+    #[test]
+    fn shows_every_comment_it_loaded_the_latest_on_top() {
+        let mut d = details(&[NEEDS_INPUT], Some(QUESTION));
+        let at = |id: &str, author: &str, body: &str| Comment {
+            id: id.into(),
+            author: author.into(),
+            body: body.into(),
+            created_at: jiff::Timestamp::now(),
+        };
+        d.comments.insert(0, at("c0", "me", "An earlier note."));
+        d.comments.insert(0, at("c00", "bot", "Started on it."));
+        d.comment_count = 5;
+        let mut o = overlay_with(d, Context::default());
+        let s = screen(&mut o);
+        let (question, earlier) = (
+            s.find("Question").unwrap(),
+            s.find("Earlier comments (4)").unwrap(),
+        );
+        assert!(question < earlier, "{s}");
+        assert!(s.contains("… 2 older on GitHub (o)"), "{s}");
+        let (first, second) = (
+            s.find("Started on it.").unwrap(),
+            s.find("An earlier note.").unwrap(),
+        );
+        assert!(first < second, "oldest first: {s}");
+        // The latest is not repeated.
+        assert_eq!(s.matches("Drop the field?").count(), 1, "{s}");
+    }
+
+    #[test]
+    fn any_open_issue_takes_a_comment_and_a_release_where_it_starts_work() {
+        let watched = Context {
+            watched: true,
+            ..Context::default()
+        };
+        let mut o = overlay_with(details(&[], None), watched.clone());
+        assert!(
+            screen(&mut o)
+                .contains("[ 3 ] write a comment: send it alone, or block or release with it")
+        );
+        press(&mut o, KeyCode::Char('3'), Ok("x".into()));
+        press(&mut o, KeyCode::Enter, Ok("x".into()));
+        typed(&mut o, "go");
+        press(&mut o, KeyCode::Tab, Ok("x".into()));
+        let s = screen(&mut o);
+        assert!(
+            s.contains("[ 3 ] comment + release: label it dispatch:ready, issuewright starts it"),
+            "{s}"
+        );
+        press(&mut o, KeyCode::Char('3'), Ok("x".into()));
+        let (_, sent) = press(&mut o, KeyCode::Enter, Ok("x".into()));
+        assert_eq!(sent, Some(Act::Comment("go".into(), After::Release)));
+        // In flight, a comment is all it takes.
+        let o = overlay_with(details(&[RUNNING], None), watched);
+        let shown = match &o.state {
+            State::Shown(s) => s
+                .buttons
+                .iter()
+                .map(|b| b.label.clone())
+                .collect::<Vec<_>>(),
+            _ => panic!("not shown"),
+        };
+        assert_eq!(shown, ["write a comment: send it alone, or block with it"]);
     }
 }
