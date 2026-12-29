@@ -1080,6 +1080,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
             End::Unresolvable(w) => {
                 format!("can't be looked up ({w}): fix the reference in {held}")
             }
+            End::NoDesign => "epic without a design: add a type:design sub-issue".into(),
             End::Cycle(m) => format!(
                 "deadlock: {} wait on each other; drop one dependency",
                 v.names(m, &s.at)
@@ -1674,6 +1675,7 @@ hint: a continuation line
             epic: epic.map(|e| IssueRef::new("o/a", e)),
             blockers: blockers.iter().map(|b| IssueRef::new("o/a", *b)).collect(),
             unresolved: None,
+            lacks_design: false,
             progress: None,
         }
     }

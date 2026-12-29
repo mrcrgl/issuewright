@@ -34,6 +34,9 @@ pub const ALL_LABELS: [&str; 8] = [
 pub const STATUS_BLOCKED: &str = "status:blocked";
 /// Marks an epic even before (or without) native sub-issues.
 pub const TYPE_EPIC: &str = "type:epic";
+/// Marks the sub-issue whose PR is the epic's design. You merge that PR
+/// yourself; the epic's other sub-issues wait for it.
+pub const TYPE_DESIGN: &str = "type:design";
 /// Set by issuewright on every open issue with sub-issues, to find epics by
 /// label.
 pub const EPIC: &str = "epic";
@@ -137,6 +140,10 @@ pub struct Issue {
     pub native_blockers: Vec<IssueRef>,
     /// References under the `Dependencies / Blockers` heading of the body.
     pub body_blockers: Vec<IssueRef>,
+    /// Its epic needs a design first and has no `type:design` sub-issue
+    /// (see `design::require`).
+    #[serde(default)]
+    pub lacks_design: bool,
 }
 
 impl Issue {

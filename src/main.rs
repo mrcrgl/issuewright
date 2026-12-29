@@ -5,6 +5,7 @@ mod app;
 mod body;
 mod config;
 mod daemon;
+mod design;
 mod gh_config;
 mod github;
 mod graph;

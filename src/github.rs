@@ -432,7 +432,7 @@ impl Gh {
         }
     }
 
-    /// Creates or updates the `dispatch:*` labels in a repository.
+    /// Creates or updates the `dispatch:*` and `type:design` labels in a repository.
     pub fn ensure_labels(&self, repo: &str) -> Result<()> {
         let defs = [
             (READY, "0e8a16", "Released for a dispatched session"),
@@ -456,6 +456,11 @@ impl Gh {
                 CHANGES,
                 "e99695",
                 "The reviewer requested changes; issuewright resumes the PR's author to make them",
+            ),
+            (
+                TYPE_DESIGN,
+                "bfd4f2",
+                "The epic's design; you merge its PR, then the other sub-issues start",
             ),
             (APPROVED, "0e8a16", "The reviewer session approved the PR"),
             (
@@ -984,6 +989,7 @@ pub fn absorb_issue_node(snap: &mut Snapshot, v: &Value) -> Result<()> {
         sub_issues_completed: summary("completed"),
         native_blockers: native,
         body_blockers,
+        lacks_design: false,
     });
     Ok(())
 }

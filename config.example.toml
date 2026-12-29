@@ -39,6 +39,9 @@ disk_paths = ["/"]
 # When all sub-issues of an epic are closed, a session checks the epic's
 # acceptance criteria and closes it.
 # check_epics = true
+# The sub-issues of a type:epic issue wait until you merged the PR of its
+# type:design sub-issue.
+# require_design = true
 # epic_check_prompt_template = "~/.config/issuewright/epic-check-prompt.md"
 
 [env]

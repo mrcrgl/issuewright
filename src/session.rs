@@ -9,13 +9,16 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, RepoConfig, expand_home, home_dir};
 use crate::github::{Verdict, review_marker};
-use crate::model::{IssueRef, Snapshot};
+use crate::model::{IssueRef, IssueStatus, Snapshot, TYPE_DESIGN};
 use crate::slots::Slot;
 use crate::state::{Kind, Mode, ReviewedPr};
 
 pub const DEFAULT_PROMPT: &str = include_str!("prompt.md");
 pub const DEFAULT_REVIEW_PROMPT: &str = include_str!("review_prompt.md");
 pub const DEFAULT_PR_REVIEW_PROMPT: &str = include_str!("pr_review_prompt.md");
+/// Added to the implement prompt, built-in or configured, for a
+/// `type:design` issue.
+pub const DESIGN_PROMPT: &str = include_str!("design_prompt.md");
 pub const DEFAULT_EPIC_CHECK_PROMPT: &str = include_str!("epic_check_prompt.md");
 pub const CI_FAILED_PROMPT: &str = include_str!("ci_failed_prompt.md");
 pub const REBASE_PROMPT: &str = include_str!("rebase_prompt.md");
@@ -481,6 +484,16 @@ pub fn load_template(cfg: &Config, kind: Kind) -> Result<String> {
     read_template(file.as_deref(), builtin)
 }
 
+/// The implement template for `issue`, with what a design needs besides.
+pub fn implement_template(cfg: &Config, issue: &IssueStatus) -> Result<String> {
+    let mut t = load_template(cfg, Kind::Implement)?;
+    if issue.has_label(TYPE_DESIGN) {
+        t.push_str("\n\n");
+        t.push_str(DESIGN_PROMPT);
+    }
+    Ok(t)
+}
+
 /// The prompt template of a PR reviewed on its own.
 pub fn load_pr_review_template(cfg: &Config) -> Result<String> {
     read_template(
@@ -923,6 +936,38 @@ mod tests {
         }
         assert!(!p.contains("ask the user here") && !p.contains("Ask for confirmation"));
         assert!(p.contains("--add-label dispatch:needs-input --remove-label dispatch:running"));
+    }
+
+    #[test]
+    fn only_a_design_issue_gets_the_design_brief() {
+        let cfg: Config = toml::from_str("[[repo]]\nname = \"acme/app\"\n").unwrap();
+        let prompt = |labels: &[&str]| {
+            let issue = IssueStatus {
+                r: IssueRef::new("acme/app", 7),
+                title: "Design".into(),
+                state: crate::model::IssueState::Open,
+                labels: labels.iter().map(|l| l.to_string()).collect(),
+                created_at: chrono::Utc::now(),
+                closed_at: None,
+                merged_pr: None,
+            };
+            let v = PromptVars {
+                repo: "acme/app",
+                number: 7,
+                title: "Design",
+                mode: Mode::Interactive,
+                branch: "feat/7-design",
+                continued: false,
+                epic: "acme/app#1 (Epic)".into(),
+                blockers: "none".into(),
+            };
+            render_prompt(&implement_template(&cfg, &issue).unwrap(), &v)
+        };
+        let design = prompt(&[TYPE_DESIGN]);
+        assert!(design.contains("This issue is the design of the epic"));
+        assert!(design.contains("`Closes #7`, then `dispatch:ci`"));
+        assert!(!design.contains("{number}"));
+        assert!(!prompt(&["enhancement"]).contains("This issue is the design of the epic"));
     }
 
     #[test]
