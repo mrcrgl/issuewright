@@ -1,9 +1,11 @@
 //! `issuewright watch`: a screen to keep open beside the daemon. It shows the
-//! running sessions, the work in flight, the epics, and everything that needs you: the
-//! questions, the reviews that are yours, and the ends of chains of blockers
-//! that won't move until you act, those that free the most work first.
+//! work in one list (what runs in which slot, what is in CI or review, what
+//! waits for a slot), and everything that needs you: the questions, the
+//! reviews that are yours, and the ends of chains of blockers that won't move
+//! until you act, those that free the most work first. Below are the epics
+//! with their progress.
 //!
-//! Its Stats tab (`5`) shows throughput and efficiency per day, from the
+//! Its Stats tab (`4`) shows throughput and efficiency per day, from the
 //! daemon's log and the slots' transcripts (see [`crate::stats`]).
 //!
 //! It reads only what the daemon writes (`status.json`, the slot locks, the
@@ -30,6 +32,7 @@ use crate::answer::{Outcome, Overlay};
 use crate::config::Config;
 use crate::graph::{self, End, Stall};
 use crate::model::*;
+use crate::scheduler::Verdict;
 use crate::slot_health::{self, UnhealthySlot};
 use crate::state::{Kind, SlotLock, State, Status, Waiting};
 use crate::stats::{self, Day, Tokens};
@@ -309,7 +312,7 @@ impl Rows {
     }
 }
 
-const PANES: [&str; 4] = ["Sessions", "Pipeline", "Needs you", "Epics"];
+const PANES: [&str; 3] = ["Work", "Needs you", "Epics"];
 
 #[derive(Default)]
 struct App {
@@ -379,10 +382,10 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
         if let Some(outcome) = app.overlay.as_mut().map(Overlay::poll) {
             app.settle(&view, outcome);
         }
+        let work = work_items(cfg, &view);
         let asks = asks(cfg, &view);
         let panes = [
-            session_rows(cfg, &view),
-            pipeline_rows(cfg, &view),
+            work_rows(cfg, &view, &work),
             needs_you_rows(&view, &asks),
             epic_rows(&view, &asks),
         ];
@@ -390,7 +393,7 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
             stats.refresh(cfg);
             term.draw(|f| draw_stats(f, &stats, &app))?;
         } else {
-            term.draw(|f| draw(f, cfg, &view, &panes, &mut app))?;
+            term.draw(|f| draw(f, cfg, &view, &work, &panes, &mut app))?;
         }
         if event::poll(Duration::from_millis(250))?
             && let Event::Key(k) = event::read()?
@@ -422,11 +425,11 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(());
                     }
-                    KeyCode::Char(c @ '1'..='4') => {
+                    KeyCode::Char(c @ '1'..='3') => {
                         app.stats_tab = false;
                         app.focus = c as usize - '1' as usize;
                     }
-                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('5') => {
+                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('4') => {
                         app.stats_tab = false
                     }
                     KeyCode::Char('r') => stats.loaded = None,
@@ -441,8 +444,8 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                 }
                 KeyCode::Tab => app.focus = (p + 1) % PANES.len(),
                 KeyCode::BackTab => app.focus = (p + PANES.len() - 1) % PANES.len(),
-                KeyCode::Char(c @ '1'..='4') => app.focus = c as usize - '1' as usize,
-                KeyCode::Char('5') => app.stats_tab = true,
+                KeyCode::Char(c @ '1'..='3') => app.focus = c as usize - '1' as usize,
+                KeyCode::Char('4') => app.stats_tab = true,
                 KeyCode::Down | KeyCode::Char('j') => app.select(&panes[p], p, 1),
                 KeyCode::Up | KeyCode::Char('k') => app.select(&panes[p], p, -1),
                 KeyCode::PageDown | KeyCode::Char(' ') => app.select(&panes[p], p, page),
@@ -512,12 +515,20 @@ fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn draw(f: &mut Frame, cfg: &Config, v: &View, panes: &[Rows; PANES.len()], app: &mut App) {
+fn draw(
+    f: &mut Frame,
+    cfg: &Config,
+    v: &View,
+    work: &[Item],
+    panes: &[Rows; PANES.len()],
+    app: &mut App,
+) {
     let slots: usize = cfg.repos.iter().map(|r| r.slots).sum();
-    let top = (panes[0].lines.len().max(panes[1].lines.len()).max(1) as u16 + 2).min(14);
+    let most = (f.area().height / 3).max(16);
+    let top = (panes[0].lines.len() as u16 + 2).min(most);
     let header = header_lines(cfg, v, slots);
-    let epics = (panes[3].lines.len().max(1) as u16 + 2).min(8);
-    let [head, upper, deps, epics, events, footer] = Layout::vertical([
+    let epics = (panes[2].lines.len().max(1) as u16 + 2).min(8);
+    let [head, work_area, deps, epics, events, footer] = Layout::vertical([
         Constraint::Length(header.len() as u16),
         Constraint::Length(top),
         Constraint::Min(5),
@@ -526,40 +537,23 @@ fn draw(f: &mut Frame, cfg: &Config, v: &View, panes: &[Rows; PANES.len()], app:
         Constraint::Length(1),
     ])
     .areas(f.area());
-    let [sessions, pipe] =
-        Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(upper);
 
     f.render_widget(Paragraph::new(header), head);
-    let asks = panes[2].targets.iter().filter(|t| t.is_some()).count();
+    let asks = panes[1].targets.iter().filter(|t| t.is_some()).count();
     let needs_title = if asks > 0 {
         vec![
-            " 3 Needs you ".into(),
+            " 2 Needs you ".into(),
             Span::styled(format!(" {asks} "), Style::new().black().on_yellow().bold()),
             " ".into(),
         ]
     } else {
-        vec![" 3 Needs you ".into()]
+        vec![" 2 Needs you ".into()]
     };
-    let counts = pipeline_counts(v);
-    let titles = [
-        vec![format!(" 1 Sessions  {}/{slots} ", v.locks.len()).into()],
-        vec![
-            " 2 Pipeline ".into(),
-            Span::styled(
-                if counts.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {counts} ")
-                },
-                dim(),
-            ),
-        ],
-        needs_title,
-        vec![format!(" 4 Epics  {} ", v.status.epics.len()).into()],
-    ];
-    for (i, area) in [sessions, pipe, deps, epics].into_iter().enumerate() {
-        pane(f, area, titles[i].clone(), &panes[i], app, i);
-    }
+    let slots_title = vec![format!(" 1 Work  {}/{slots} slots ", v.locks.len()).into()];
+    pane(f, work_area, slots_title, legend(work), &panes[0], app, 0);
+    pane(f, deps, needs_title, vec![], &panes[1], app, 1);
+    let epics_title = vec![format!(" 3 Epics  {} ", v.status.epics.len()).into()];
+    pane(f, epics, epics_title, vec![], &panes[2], app, 2);
     f.render_widget(
         Paragraph::new(event_lines(v))
             .block(Block::bordered().title(" Events ").border_style(dim())),
@@ -577,6 +571,7 @@ fn pane(
     f: &mut Frame,
     area: Rect,
     title: Vec<Span<'static>>,
+    bottom: Vec<Span<'static>>,
     rows: &Rows,
     app: &mut App,
     i: usize,
@@ -595,7 +590,8 @@ fn pane(
     }
     let max = (rows.lines.len() as u16).saturating_sub(inner);
     app.scroll[i] = app.scroll[i].min(max);
-    let mut lines = rows.lines.clone();
+    let width = area.width.saturating_sub(2) as usize;
+    let mut lines: Vec<Line> = rows.lines.iter().map(|l| fit(l, width)).collect();
     if focused && let Some(at) = sel {
         lines[at] = lines[at].clone().patch_style(
             Style::new()
@@ -608,10 +604,40 @@ fn pane(
         Paragraph::new(lines).scroll((app.scroll[i], 0)).block(
             Block::bordered()
                 .title(Line::from(title))
+                .title_bottom(Line::from(bottom))
                 .border_style(border),
         ),
         area,
     );
+}
+
+/// `line` cut to `width` columns, ending in `…` when something is left out.
+fn fit(line: &Line<'static>, width: usize) -> Line<'static> {
+    if line.width() <= width {
+        return line.clone();
+    }
+    let mut left = width.saturating_sub(1);
+    let mut out = Line::default().style(line.style);
+    for s in &line.spans {
+        if s.width() <= left {
+            left -= s.width();
+            out.push_span(s.clone());
+            continue;
+        }
+        let mut text = String::new();
+        for c in s.content.chars() {
+            let w = Span::raw(c.to_string()).width();
+            if w > left {
+                break;
+            }
+            left -= w;
+            text.push(c);
+        }
+        text.push('…');
+        out.push_span(Span::styled(text, s.style));
+        break;
+    }
+    out
 }
 
 pub(crate) fn ago(t: Timestamp) -> String {
@@ -803,120 +829,293 @@ fn sparkline(usage: &[crate::state::Usage], cap: usize, now: Timestamp, width: u
         .collect()
 }
 
-/// The busy slots, those asking you first, then the oldest; the free ones
-/// in one line at the end, so the active sessions always fit, after those set
-/// aside because preparing them failed.
-fn session_rows(cfg: &Config, v: &View) -> Rows {
-    let mut out = Rows::default();
-    let mut busy: Vec<&SlotLock> = v.locks.iter().collect();
-    busy.sort_by_key(|l| (v.waiting_of(l).is_none(), l.started_at));
-    let w = busy
-        .iter()
-        .map(|l| v.repo(&l.repo).chars().count())
-        .max()
-        .unwrap_or(0);
-    for l in busy {
-        let slot = format!("{:<w$} {} ", v.repo(&l.repo), l.slot);
-        let alive = match (&l.tmux_window, &v.windows) {
-            (Some(w), Some(ws)) if !ws.contains(w) => Some("ended"),
-            _ => None,
-        };
-        let done = l.done_since.is_some()
+/// Where an issue stands. The order is the list's: what asks you, then the
+/// work closest to merged, then what waits for a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Phase {
+    /// Its session waits for your answer.
+    Asks,
+    /// Its session's window is gone.
+    Ended,
+    Merging,
+    Approved,
+    Changes,
+    /// Its PR waits for your review: a repository without `auto_merge`.
+    YourReview,
+    Review,
+    Ci,
+    EpicCheck,
+    Running,
+    /// Its session is done and about to be closed.
+    Done,
+    /// Ready with nothing in its way: starts at the next free slot.
+    Ready,
+}
+
+impl Phase {
+    /// The icon, what the legend calls it, and its color.
+    fn look(self) -> (&'static str, &'static str, Style) {
+        let s = Style::new();
+        match self {
+            Phase::Asks => ("?", "asks you", s.black().on_yellow().bold()),
+            Phase::Ended => ("✗", "ended", s.yellow()),
+            Phase::Merging => ("»", "merging", s.green()),
+            Phase::Approved => ("✓", "approved", s.green()),
+            Phase::Changes => ("↺", "changes", s.yellow()),
+            Phase::YourReview => ("◆", "your review", s.magenta().bold()),
+            Phase::Review => ("◇", "review", s.magenta()),
+            Phase::Ci => ("◐", "CI", s.blue()),
+            Phase::EpicCheck => ("◎", "epic check", s.blue()),
+            Phase::Running => ("●", "running", s.cyan()),
+            Phase::Done => ("·", "done", s.green()),
+            Phase::Ready => ("○", "ready", dim()),
+        }
+    }
+}
+
+/// One issue in the Work pane.
+struct Item {
+    issue: IssueRef,
+    phase: Phase,
+    /// The slots its sessions hold: mostly none or one, two while a finished
+    /// session is still open beside the next one.
+    slots: Vec<usize>,
+    since: Option<Timestamp>,
+    window: Option<String>,
+}
+
+/// The phase the issue's `dispatch:*` label stands for, if it is in flight.
+/// Epics have a pane of their own.
+fn phase_of_label(n: &graph::Node, by_you: bool) -> Option<Phase> {
+    if n.state != IssueState::Open || n.has(NEEDS_INPUT) || n.progress.is_some() {
+        return None;
+    }
+    let review = if by_you {
+        Phase::YourReview
+    } else {
+        Phase::Review
+    };
+    [
+        (MERGING, Phase::Merging),
+        (APPROVED, Phase::Approved),
+        (CHANGES, Phase::Changes),
+        (REVIEW, review),
+        (CI, Phase::Ci),
+        (RUNNING, Phase::Running),
+    ]
+    .into_iter()
+    .find_map(|(label, p)| n.has(label).then_some(p))
+}
+
+/// Every issue that holds a slot, is in flight or waits for a slot, once.
+/// Within a phase the oldest comes first, the ready ones in the order they
+/// start.
+fn work_items(cfg: &Config, v: &View) -> Vec<Item> {
+    let by_you = reviewed_by_you(cfg);
+    let done = |l: &SlotLock| {
+        l.done_since.is_some()
             || v.status
                 .done_waiting_to_close
                 .iter()
-                .any(|d| d.key() == l.issue.key());
-        let mut spans = vec![
-            Span::raw(slot),
-            Span::styled(format!("{:<10}", l.kind.to_string()), kind_style(l)),
-            Span::styled(format!("#{:<6}", l.issue.number), Style::new().bold()),
-            Span::styled(format!("{:>6} ", ago(l.started_at)), dim()),
-        ];
-        if let Some(a) = alive {
-            spans.push(Span::styled(format!("{a} "), Style::new().yellow()));
+                .any(|d| d.key() == l.issue.key())
+    };
+    let ended = |l: &SlotLock| match (&l.tmux_window, &v.windows) {
+        (Some(w), Some(ws)) => !ws.contains(w),
+        _ => false,
+    };
+    let mut locks: BTreeMap<_, Vec<&SlotLock>> = BTreeMap::new();
+    for l in &v.locks {
+        locks.entry(l.issue.key()).or_default().push(l);
+    }
+    let labeled: BTreeMap<_, Phase> = v
+        .status
+        .graph
+        .iter()
+        .filter_map(|n| Some((n.issue.key(), phase_of_label(n, by_you(&n.issue))?)))
+        .collect();
+
+    let mut out = Vec::new();
+    for (key, mut ls) in locks.clone() {
+        // The session to go to: the one asking you, else one still working.
+        ls.sort_by_key(|l| {
+            (
+                v.waiting_of(l).is_none(),
+                done(l),
+                l.kind != Kind::Implement,
+            )
+        });
+        let l = ls[0];
+        // A session is ahead of the labels, which are as old as the last poll.
+        let (phase, since) = if ended(l) {
+            (Phase::Ended, Some(l.started_at))
         } else if let Some(w) = v.waiting_of(l) {
-            spans.push(Span::styled(
-                format!("asks you {} ", ago(w.since)),
-                Style::new().black().on_yellow().bold(),
-            ));
-            let note = match w.nudged_at {
-                Some(_) => "moving it to GitHub ".to_string(),
-                None if v.question_timeout > 0 => {
-                    let left = v.question_timeout as i64 - (Timestamp::now() - w.since).as_secs();
-                    format!(
-                        "GitHub in {} ",
-                        ago(Timestamp::now() - SignedDuration::from_secs(left.max(0)))
-                    )
-                }
-                None => String::new(),
+            (Phase::Asks, Some(w.since))
+        } else if done(l) {
+            let phase = labeled.get(&key).copied().unwrap_or(Phase::Done);
+            (phase, v.last_event(&l.issue))
+        } else {
+            let phase = match l.kind {
+                Kind::Implement => Phase::Running,
+                Kind::Review => Phase::Review,
+                Kind::EpicCheck => Phase::EpicCheck,
             };
-            spans.push(Span::styled(note, Style::new().yellow()));
-        } else if done {
-            spans.push(Span::styled("done ", Style::new().green()));
+            (phase, Some(l.started_at))
+        };
+        out.push(Item {
+            issue: l.issue.clone(),
+            phase,
+            slots: ls.iter().map(|l| l.slot).collect(),
+            since,
+            window: l.tmux_window.clone(),
+        });
+    }
+    let without_slot = |issue: &IssueRef, phase, since| Item {
+        issue: issue.clone(),
+        phase,
+        slots: vec![],
+        since,
+        window: None,
+    };
+    for n in &v.status.graph {
+        let key = n.issue.key();
+        if let Some(phase) = labeled.get(&key)
+            && !locks.contains_key(&key)
+        {
+            out.push(without_slot(&n.issue, *phase, v.last_event(&n.issue)));
         }
-        spans.push(Span::styled(title_of(v, &l.issue), dim()));
+    }
+    out.sort_by_key(|i| (i.phase, i.since));
+    for e in &v.status.plan.entries {
+        let key = e.issue.key();
+        if !matches!(e.verdict, Verdict::Skipped(_))
+            && !graph::waits(&v.status.graph, &e.issue)
+            && !locks.contains_key(&key)
+            && !labeled.contains_key(&key)
+        {
+            out.push(without_slot(&e.issue, Phase::Ready, None));
+        }
+    }
+    out
+}
+
+/// The icons in use, with their meaning and how many issues have each.
+fn legend(work: &[Item]) -> Vec<Span<'static>> {
+    let mut counts: BTreeMap<Phase, usize> = BTreeMap::new();
+    for i in work {
+        *counts.entry(i.phase).or_default() += 1;
+    }
+    let mut out = Vec::new();
+    for (phase, n) in counts {
+        let (icon, name, style) = phase.look();
+        out.push(" ".into());
+        out.push(Span::styled(icon, style));
+        out.push(Span::styled(format!(" {n} {name} "), dim()));
+    }
+    out
+}
+
+/// One line per issue: icon, slot, issue, age, title. The slots set aside
+/// because preparing them failed, and the free ones in one line, come before
+/// the issues that wait for a slot.
+fn work_rows(cfg: &Config, v: &View, work: &[Item]) -> Rows {
+    let mut out = Rows::default();
+    if v.status.graph.is_empty() && !v.status.plan.entries.is_empty() {
         out.push(
-            Line::from(spans),
-            Some(Target {
-                issue: l.issue.clone(),
-                window: l.tmux_window.clone(),
-            }),
+            Line::styled("restart issuewright to record the work in flight", dim()),
+            None,
         );
     }
-    let mut set_aside = 0;
+    let slots = |i: &Item| {
+        let s: Vec<String> = i.slots.iter().map(usize::to_string).collect();
+        s.join("+")
+    };
+    let widest = |ws: &mut dyn Iterator<Item = usize>| ws.max().unwrap_or(0);
+    let slot_w = widest(&mut work.iter().map(|i| slots(i).len()));
+    let name_w = widest(
+        &mut work
+            .iter()
+            .map(|i| v.name(&i.issue).chars().count().min(NAME_MAX)),
+    );
+    let row = |i: &Item| {
+        let (icon, _, style) = i.phase.look();
+        let since = i.since.map(ago).unwrap_or_default();
+        let line = Line::from(vec![
+            Span::styled(icon, style),
+            Span::raw(format!(" {:<slot_w$} ", slots(i))),
+            Span::styled(
+                format!("{:<name_w$} ", clip(&v.name(&i.issue), NAME_MAX)),
+                Style::new().bold(),
+            ),
+            Span::styled(format!("{since:>6}  "), dim()),
+            Span::raw(title_of(v, &i.issue)),
+        ]);
+        let target = Target {
+            issue: i.issue.clone(),
+            window: i.window.clone(),
+        };
+        (line, Some(target))
+    };
+    let (ready, busy): (Vec<&Item>, Vec<&Item>) =
+        work.iter().partition(|i| i.phase == Phase::Ready);
+    for i in busy {
+        let (line, target) = row(i);
+        out.push(line, target);
+    }
     for r in &cfg.repos {
         for u in slot_health::set_aside(r, &v.locks, &v.unhealthy) {
-            set_aside += 1;
+            let red = Style::new().red().bold();
             out.push(
                 Line::from(vec![
-                    Span::raw(format!("{:<w$} {} ", v.repo(r.short()), u.slot)),
-                    Span::styled(
-                        format!("unhealthy {} ", ago(u.since)),
-                        Style::new().red().bold(),
-                    ),
+                    Span::styled("!", red),
+                    Span::raw(format!(" {:<slot_w$} ", u.slot)),
+                    Span::raw(format!("{:<name_w$} ", v.repo(r.short()))),
+                    Span::styled(format!("{:>6}  ", ago(u.since)), dim()),
+                    Span::styled("unhealthy ", red),
                     Span::styled(u.error.clone(), dim()),
                 ]),
                 None,
             );
         }
     }
-    let free: Vec<String> = cfg
-        .repos
-        .iter()
-        .flat_map(|r| {
-            let used = v
-                .locks
-                .iter()
-                .filter(|l| l.repo.eq_ignore_ascii_case(&r.name))
-                .count()
-                + slot_health::set_aside(r, &v.locks, &v.unhealthy).len();
-            let n = r.slots.saturating_sub(used);
-            let name = v.repo(r.short()).to_string();
-            (n > 0).then(|| if n > 1 { format!("{name} ×{n}") } else { name })
-        })
-        .collect();
-    if !free.is_empty() {
-        let n: usize = cfg.repos.iter().map(|r| r.slots).sum::<usize>() - v.locks.len() - set_aside;
-        out.push(
-            Line::from(vec![
-                Span::styled(
-                    format!("{n} free  "),
-                    Style::new().bold().fg(Color::DarkGray),
-                ),
-                Span::styled(free.join(", "), dim()),
-            ]),
-            None,
-        );
+    if let Some(line) = free_slots(cfg, v) {
+        out.push(line, None);
+    }
+    for i in ready {
+        let (line, target) = row(i);
+        out.push(line, target);
+    }
+    if out.lines.is_empty() {
+        out.push(Line::styled("nothing in flight", dim()), None);
     }
     out
 }
 
-fn kind_style(l: &SlotLock) -> Style {
-    match l.kind {
-        Kind::Implement => Style::new().cyan(),
-        Kind::Review => Style::new().magenta(),
-        Kind::EpicCheck => Style::new().blue(),
+/// The free slots by repository, or none if all are taken.
+fn free_slots(cfg: &Config, v: &View) -> Option<Line<'static>> {
+    let mut total = 0;
+    let mut free = Vec::new();
+    for r in &cfg.repos {
+        let used = v
+            .locks
+            .iter()
+            .filter(|l| l.repo.eq_ignore_ascii_case(&r.name))
+            .count()
+            + slot_health::set_aside(r, &v.locks, &v.unhealthy).len();
+        let n = r.slots.saturating_sub(used);
+        total += n;
+        let name = v.repo(r.short());
+        match n {
+            0 => {}
+            1 => free.push(name.to_string()),
+            _ => free.push(format!("{name} ×{n}")),
+        }
     }
+    (total > 0).then(|| {
+        Line::from(vec![
+            Span::styled(format!("{total} free  "), dim().bold()),
+            Span::styled(free.join(", "), dim()),
+        ])
+    })
 }
 
 fn title_of(v: &View, r: &IssueRef) -> String {
@@ -930,23 +1129,6 @@ fn title_of(v: &View, r: &IssueRef) -> String {
         .unwrap_or_default()
 }
 
-fn target(r: &IssueRef) -> Option<Target> {
-    Some(Target {
-        issue: r.clone(),
-        window: None,
-    })
-}
-
-/// Work in flight, closest to merged first.
-const STAGES: [(&str, Color); 6] = [
-    (MERGING, Color::Green),
-    (APPROVED, Color::Green),
-    (CHANGES, Color::Yellow),
-    (REVIEW, Color::Magenta),
-    (CI, Color::Blue),
-    (RUNNING, Color::Cyan),
-];
-
 /// The repositories whose PRs a person reviews: no `auto_merge`.
 fn reviewed_by_you<'a>(cfg: &'a Config) -> impl Fn(&IssueRef) -> bool + 'a {
     move |r: &IssueRef| {
@@ -954,79 +1136,6 @@ fn reviewed_by_you<'a>(cfg: &'a Config) -> impl Fn(&IssueRef) -> bool + 'a {
             .iter()
             .any(|c| c.name.eq_ignore_ascii_case(&r.repo) && !c.auto_merge)
     }
-}
-
-/// In the pipeline at the stage `label`. Epics have a pane of their own.
-fn in_stage(n: &graph::Node, label: &str) -> bool {
-    n.has(label) && n.state == IssueState::Open && !n.has(NEEDS_INPUT) && n.progress.is_none()
-}
-
-fn pipeline_rows(cfg: &Config, v: &View) -> Rows {
-    let mut out = Rows::default();
-    if v.status.graph.is_empty() && !v.status.plan.entries.is_empty() {
-        out.push(
-            Line::styled("restart issuewright to record the pipeline", dim()),
-            None,
-        );
-        return out;
-    }
-    let by_you = reviewed_by_you(cfg);
-    let w = v
-        .status
-        .graph
-        .iter()
-        .filter(|n| STAGES.iter().any(|(l, _)| in_stage(n, l)))
-        .map(|n| v.name(&n.issue).chars().count().min(NAME_MAX))
-        .max()
-        .unwrap_or(0);
-    for (label, color) in STAGES {
-        let mut here: Vec<&graph::Node> = v
-            .status
-            .graph
-            .iter()
-            .filter(|n| in_stage(n, label))
-            .collect();
-        // Oldest first: what sat longest is at the top of its stage.
-        here.sort_by_key(|n| v.last_event(&n.issue));
-        for n in here {
-            let mut stage = label.trim_start_matches("dispatch:").to_string();
-            if label == REVIEW && by_you(&n.issue) {
-                stage.push_str(" (you)");
-            }
-            let since = v
-                .last_event(&n.issue)
-                .map(ago)
-                .unwrap_or_else(|| "–".into());
-            out.push(
-                Line::from(vec![
-                    Span::styled(format!("{stage:<13}"), Style::new().fg(color)),
-                    Span::styled(
-                        format!("{:<w$} ", clip(&v.name(&n.issue), NAME_MAX)),
-                        Style::new().bold(),
-                    ),
-                    Span::styled(format!("{since:>5}  "), dim()),
-                    Span::styled(n.title.clone(), dim()),
-                ]),
-                target(&n.issue),
-            );
-        }
-    }
-    if out.lines.is_empty() {
-        out.push(Line::styled("nothing in flight", dim()), None);
-    }
-    out
-}
-
-/// How many of each stage are in flight, for the pane's title.
-fn pipeline_counts(v: &View) -> String {
-    STAGES
-        .iter()
-        .filter_map(|(label, _)| {
-            let n = v.status.graph.iter().filter(|n| in_stage(n, label)).count();
-            (n > 0).then(|| format!("{n} {}", label.trim_start_matches("dispatch:")))
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 /// Something only you can move, with what to do about it.
@@ -1060,7 +1169,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 issue: l.issue.clone(),
                 frees: frees(&l.issue),
                 since: Some(w.since),
-                what: "the session asks you; Enter goes to it".into(),
+                what: reply_hint(w, v.question_timeout),
                 window: l.tmux_window.clone(),
             });
         }
@@ -1183,6 +1292,21 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
     out
 }
 
+/// What to do about a session asking you, and until when it does so in its
+/// window.
+fn reply_hint(w: &Waiting, timeout: u64) -> String {
+    let until = if w.nudged_at.is_some() {
+        "; it's moving to GitHub".to_string()
+    } else if timeout > 0 {
+        let moves = w.since + SignedDuration::from_secs(timeout as i64);
+        let left = (moves - Timestamp::now()).max(SignedDuration::ZERO);
+        format!("; on GitHub in {}", ago(Timestamp::now() - left))
+    } else {
+        String::new()
+    };
+    format!("the session asks you, Enter goes to it{until}")
+}
+
 /// Whether `r` is the epic `e`, or below it in the tree of sub-issues.
 fn within(v: &View, r: &IssueRef, e: &IssueRef) -> bool {
     let mut seen = BTreeSet::new();
@@ -1201,6 +1325,13 @@ fn within(v: &View, r: &IssueRef, e: &IssueRef) -> bool {
             .or_else(|| node.and_then(|x| x.epic.clone()));
     }
     false
+}
+
+fn target(r: &IssueRef) -> Option<Target> {
+    Some(Target {
+        issue: r.clone(),
+        window: None,
+    })
 }
 
 /// `width` characters, filled by the share of sub-issues done.
@@ -1241,7 +1372,7 @@ fn epic_rows(v: &View, asks: &[Ask]) -> Rows {
                 .filter(|n| n.epic.as_ref().is_some_and(|x| x.key() == e.issue.key()) && want(n))
                 .count()
         };
-        let flying = subs(&|n| STAGES.iter().any(|(l, _)| in_stage(n, l)));
+        let flying = subs(&|n| phase_of_label(n, false).is_some());
         let ready = subs(&|n| n.state == IssueState::Open && n.has(READY));
         let checking = v
             .locks
@@ -1478,9 +1609,9 @@ fn tabs(stats: bool) -> Vec<Span<'static>> {
         }
     };
     vec![
-        tab(" Live 1-4 ", !stats),
+        tab(" Live 1-3 ", !stats),
         " ".into(),
-        tab(" Stats 5 ", stats),
+        tab(" Stats 4 ", stats),
         "  ".into(),
     ]
 }
@@ -1580,7 +1711,7 @@ fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App) {
             Line::styled(m.clone(), Style::new().yellow())
         }
         _ => Line::styled(
-            "q quit · 1-4 or Esc back to the live panes · r reload · lead: first claim to approval · CI: to CI until green or red, queue included",
+            "q quit · 1-3 or Esc back to the live panes · r reload · lead: first claim to approval · CI: to CI until green or red, queue included",
             dim(),
         ),
     };
@@ -1593,7 +1724,7 @@ fn footer_line(f: &mut Frame, area: Rect, app: &App) {
             Line::styled(m.clone(), Style::new().yellow())
         }
         _ => Line::styled(
-            "q quit · Tab/1-4 pane · 5 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session or answer · o open on GitHub · r reload",
+            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session or answer · o open on GitHub · r reload",
             dim(),
         ),
     };
@@ -1603,6 +1734,181 @@ fn footer_line(f: &mut Frame, area: Rect, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::{Entry, Plan};
+    use crate::state::Mode;
+
+    fn lock(slot: usize, number: u64, kind: Kind) -> SlotLock {
+        SlotLock {
+            repo: "o/a".into(),
+            slot,
+            issue: IssueRef::new("o/a", number),
+            mode: Mode::Interactive,
+            branch: String::new(),
+            name: String::new(),
+            tmux_window: Some(format!("@{slot}")),
+            pid: None,
+            started_at: Timestamp::now(),
+            kind,
+            review: None,
+            done_since: None,
+            session_id: None,
+        }
+    }
+
+    /// A view of `graph`, its ready issues waiting for a slot.
+    fn busy_view(graph: Vec<graph::Node>, locks: Vec<SlotLock>) -> View {
+        let entries = graph
+            .iter()
+            .filter(|n| n.has(READY))
+            .map(|n| Entry {
+                issue: n.issue.clone(),
+                title: n.title.clone(),
+                epic: None,
+                verdict: Verdict::Waiting("no free slot".into()),
+                unlocks: 0,
+            })
+            .collect();
+        let mut v = view(Status {
+            graph,
+            plan: Plan {
+                entries,
+                ..Plan::default()
+            },
+            ..Status::default()
+        });
+        v.locks = locks;
+        v
+    }
+
+    fn slots(auto_merge: bool) -> Config {
+        toml::from_str(&format!(
+            "[[repo]]\nname = \"o/a\"\nslots = 4\nauto_merge = {auto_merge}\n"
+        ))
+        .unwrap()
+    }
+
+    fn phases(cfg: &Config, v: &View) -> Vec<(u64, Phase, Vec<usize>)> {
+        work_items(cfg, v)
+            .into_iter()
+            .map(|i| (i.issue.number, i.phase, i.slots))
+            .collect()
+    }
+
+    #[test]
+    fn work_lists_each_issue_once_with_its_phase_and_slots() {
+        let mut finished = lock(3, 4, Kind::Implement);
+        finished.done_since = Some(Timestamp::now());
+        let mut v = busy_view(
+            vec![
+                node(1, READY, None, &[]),
+                node(2, RUNNING, None, &[]),
+                node(3, CI, None, &[]),
+                node(4, REVIEW, None, &[]),
+                // Claimed since the last poll: the label is stale.
+                node(5, READY, None, &[]),
+                node(6, MERGING, None, &[]),
+                node(7, READY, None, &[2]),
+                node(8, NEEDS_INPUT, None, &[]),
+            ],
+            vec![
+                lock(1, 2, Kind::Implement),
+                lock(2, 5, Kind::Implement),
+                finished,
+                lock(4, 4, Kind::Review),
+            ],
+        );
+        v.waiting.insert(
+            ("o/a".into(), 1),
+            Waiting {
+                since: Timestamp::now(),
+                nudged_at: None,
+            },
+        );
+        assert_eq!(
+            phases(&slots(true), &v),
+            [
+                (2, Phase::Asks, vec![1]),
+                (6, Phase::Merging, vec![]),
+                (4, Phase::Review, vec![4, 3]),
+                (3, Phase::Ci, vec![]),
+                (5, Phase::Running, vec![2]),
+                (1, Phase::Ready, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_review_without_auto_merge_is_yours() {
+        let v = busy_view(vec![node(1, REVIEW, None, &[])], vec![]);
+        assert_eq!(phases(&slots(false), &v)[0].1, Phase::YourReview);
+        assert_eq!(phases(&slots(true), &v)[0].1, Phase::Review);
+    }
+
+    #[test]
+    fn a_session_without_its_window_has_ended() {
+        let mut v = busy_view(
+            vec![node(1, RUNNING, None, &[])],
+            vec![lock(1, 1, Kind::Implement)],
+        );
+        v.windows = Some(BTreeSet::new());
+        assert_eq!(phases(&slots(true), &v)[0].1, Phase::Ended);
+    }
+
+    #[test]
+    fn half_a_screen_shows_number_and_title() {
+        let cfg = slots(true);
+        let title = "Show the state of each issue as an icon, in one list";
+        let mut running = node(41, RUNNING, None, &[]);
+        running.title = title.into();
+        let mut long = node(42, CI, None, &[]);
+        long.title = "word ".repeat(40);
+        let mut v = busy_view(
+            vec![running, long, node(43, READY, None, &[])],
+            vec![lock(1, 41, Kind::Implement)],
+        );
+        v.unhealthy = vec![UnhealthySlot {
+            repo: "o/a".into(),
+            slot: 2,
+            error: "damaged worktree".into(),
+            since: Timestamp::now(),
+            failed_at: Timestamp::now(),
+            failures: 1,
+        }];
+        let work = work_items(&cfg, &v);
+        let asks = asks(&cfg, &v);
+        let panes = [
+            work_rows(&cfg, &v, &work),
+            needs_you_rows(&v, &asks),
+            epic_rows(&v, &asks),
+        ];
+        let backend = ratatui::backend::TestBackend::new(80, 36);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &cfg, &v, &work, &panes, &mut App::default()))
+            .unwrap();
+        let screen = term.backend().to_string();
+        let line = |what: &str| {
+            screen
+                .lines()
+                .find(|l| l.contains(what))
+                .unwrap_or_else(|| panic!("{what} not in\n{screen}"))
+        };
+        assert!(line("a#41").contains("● 1 a#41"));
+        assert!(line("a#41").contains(title));
+        assert!(line("a#42").contains("…│"));
+        assert!(line("a#43").contains("○"));
+        line("1 Work  1/4 slots");
+        line("◐ 1 CI  ● 1 running  ○ 1 ready");
+        line("2 free  a ×2");
+        assert!(line("damaged worktree").contains("! 2 a "));
+    }
+
+    #[test]
+    fn fit_cuts_by_columns_and_marks_it() {
+        let l = Line::from(vec![Span::raw("ab "), Span::raw("日本語")]);
+        assert_eq!(fit(&l, 9).to_string(), "ab 日本語");
+        assert_eq!(fit(&l, 8).to_string(), "ab 日本…");
+        assert_eq!(fit(&l, 3).to_string(), "ab…");
+    }
 
     #[test]
     fn counts_todays_events() {
@@ -1817,15 +2123,14 @@ hint: a continuation line
     }
 
     #[test]
-    fn epics_leave_the_pipeline() {
+    fn epics_are_not_listed_as_work() {
         let mut e = node(1, RUNNING, None, &[]);
         e.progress = Some(epic(1, 2, 2, true).progress);
         let v = view(Status {
             graph: vec![e, node(5, RUNNING, None, &[])],
             ..Status::default()
         });
-        assert_eq!(pipeline_counts(&v), "1 running");
-        assert_eq!(pipeline_rows(&config(""), &v).lines.len(), 1);
+        assert_eq!(phases(&config(""), &v), [(5, Phase::Running, vec![])]);
     }
 
     #[test]
@@ -1836,19 +2141,19 @@ hint: a continuation line
             epics: vec![epic(2, 1, 4, false)],
             ..Status::default()
         });
+        let work = work_items(&cfg, &v);
         let asks = asks(&cfg, &v);
         let panes = [
-            session_rows(&cfg, &v),
-            pipeline_rows(&cfg, &v),
+            work_rows(&cfg, &v, &work),
             needs_you_rows(&v, &asks),
             epic_rows(&v, &asks),
         ];
         let backend = ratatui::backend::TestBackend::new(120, 36);
         let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|f| draw(f, &cfg, &v, &panes, &mut App::default()))
+        term.draw(|f| draw(f, &cfg, &v, &work, &panes, &mut App::default()))
             .unwrap();
         let screen = term.backend().to_string();
-        for want in ["3 Needs you", "4 Epics  1", "1/4 sub-issues done", "Events"] {
+        for want in ["2 Needs you", "3 Epics  1", "1/4 sub-issues done", "Events"] {
             assert!(screen.contains(want), "{want} not in\n{screen}");
         }
     }

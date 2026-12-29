@@ -610,9 +610,16 @@ pub struct Hooks<'a> {
     pub issuewright: &'a str,
 }
 
+/// The tool that asks in a dialog, denied to every session. The dialog blocks
+/// in the middle of a turn, so the `Stop` hook never marks the slot as waiting
+/// and `question_timeout_secs` never starts. Denying a tool by its bare name
+/// takes it out of the session's tools.
+const QUESTION_DIALOG: &str = "AskUserQuestion";
+
 /// The settings passed with `--settings`: what issuewright generates from the
 /// config, then `session.settings`, `session.settings_file`, the repo's
-/// `settings` and `settings_file`, each merged over the previous.
+/// `settings` and `settings_file`, each merged over the previous. No override
+/// drops the rule against [`QUESTION_DIALOG`].
 pub fn settings(
     cfg: &Config,
     repo: &RepoConfig,
@@ -635,6 +642,7 @@ pub fn settings(
         deep_merge(&mut v, &read_settings_file(p)?);
     }
     // After the merges, which replace lists rather than extend them.
+    push_unique(&mut v["permissions"]["deny"], QUESTION_DIALOG.into());
     if kind == Kind::Implement {
         add_tools(&mut v, hooks.issuewright);
     }
@@ -650,17 +658,21 @@ pub fn tools_rule(issuewright: &str) -> String {
 /// the classifier; see [`crate::tools`].
 fn add_tools(v: &mut Value, issuewright: &str) {
     let rule = tools_rule(issuewright);
-    let push = |list: &mut Value, item: String| match list {
+    push_unique(&mut v["permissions"]["allow"], format!("Bash({rule})"));
+    if v["sandbox"].is_object() {
+        push_unique(&mut v["sandbox"]["excludedCommands"], rule);
+    }
+}
+
+/// Adds `item` to a settings list, which is created if there is none.
+fn push_unique(list: &mut Value, item: String) {
+    match list {
         Value::Array(a) => {
             if !a.contains(&Value::String(item.clone())) {
                 a.push(Value::String(item));
             }
         }
         other => *other = json!([item]),
-    };
-    push(&mut v["permissions"]["allow"], format!("Bash({rule})"));
-    if v["sandbox"].is_object() {
-        push(&mut v["sandbox"]["excludedCommands"], rule);
     }
 }
 
@@ -999,7 +1011,11 @@ deny = ["Bash(rm -rf *)"]
         let slot = Slot::new(&cfg, repo, 1);
         let s = settings(&cfg, repo, &slot, &H, Kind::Implement).unwrap();
         // Built-ins dropped, then the repo's raw list replaces the generated one.
-        assert_eq!(s["permissions"]["deny"], json!(["Bash(rm -rf *)"]));
+        // The question dialog stays denied.
+        assert_eq!(
+            s["permissions"]["deny"],
+            json!(["Bash(rm -rf *)", "AskUserQuestion"])
+        );
         assert_eq!(
             s["permissions"]["allow"],
             json!([
@@ -1087,6 +1103,20 @@ deny = ["Bash(rm -rf *)"]
             let other = other.to_string_lossy().into_owned();
             assert!(deny_read.contains(&other.as_str()), "{other}");
             assert!(deny.contains(&format!("Read(/{other}/**)")), "{other}");
+        }
+    }
+
+    /// Its dialog would hold the slot: `question_timeout_secs` starts at the
+    /// end of a turn.
+    #[test]
+    fn no_session_can_open_a_question_dialog() {
+        let cfg: Config = toml::from_str("[[repo]]\nname = \"a/b\"\n").unwrap();
+        let repo = &cfg.repos[0];
+        let slot = Slot::new(&cfg, repo, 1);
+        for kind in [Kind::Implement, Kind::Review, Kind::EpicCheck] {
+            let s = settings(&cfg, repo, &slot, &H, kind).unwrap();
+            let deny = s["permissions"]["deny"].as_array().unwrap();
+            assert!(deny.iter().any(|d| d == "AskUserQuestion"), "{deny:?}");
         }
     }
 

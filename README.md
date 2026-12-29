@@ -34,7 +34,7 @@ issuewright run --dry-run                                  # the queue, with rea
 issuewright run                                            # interactive mode, in tmux session "agents"
 issuewright status                                         # slots, sessions, queue, last poll
 issuewright status --tree                                  # the queue as trees of blockers
-issuewright watch                                          # live screen: sessions, pipeline, what needs you, events
+issuewright watch                                          # live screen: the work and its slots, what needs you, events
 ```
 
 `issuewright run` creates the `dispatch:*` labels in every configured repository. To release an issue, label it `dispatch:ready`.
@@ -80,12 +80,30 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 - the tabs (`Live`, `Stats`), the last poll, slots in use and sessions asking you;
 - the ready work by what it waits on: **qualified** (nothing in its way, it starts as slots free up), **behind work in flight** (it waits only on blockers that move on their own), and their sum, the work that gets done **without you**. Then what's **held** by stuck chains, the issues that **need you** (`dispatch:needs-input`), the ones **parked** with `status:blocked`, and those **in flight** (running, in CI, in review, merging);
 - today's numbers from the log: sessions started, PRs handed to CI, CI failures, approvals, closed issues, and handbacks to you. Next to them is a sparkline of busy slots over the last day, one character per half hour;
-- **1 Sessions:** the running sessions, those waiting for your answer first, then the oldest. A session waiting for you shows "asks you" with how long, and when issuewright will move its question to GitHub. The free slots share one line at the end, so the running sessions always fit;
-- **2 Pipeline:** the work in flight, closest to merged first (`merging`, `approved`, `changes-requested`, `review`, `ci`, `running`), each with how long ago issuewright's log last said something about it, so what sits still stands out. `review (you)` marks a PR in a repository without `auto_merge`, which waits for you. The title counts each stage;
-- **3 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there). `answer`: an issue at `dispatch:needs-input`, with how long since it went to you (`Enter` shows its question). `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
-- **4 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics don't show up in the pipeline;
+- **1 Work:** every issue that holds a slot, is in flight or waits for a slot, one line each: an icon for where it stands (below), the slot its session holds, the issue, for how long, and its title. The bottom border names the icons in use and counts them, and the title shows how many slots are taken. A red `!` marks a slot set aside because preparing it failed, with its last error. The free slots share one line, above the issues waiting for one. Ready issues behind a blocker aren't listed; the line with the ready work counts them. It fits half a screen: a title that is too long ends in `…`;
+- **2 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there), with when issuewright will move its question to GitHub. `answer`: an issue at `dispatch:needs-input`, with how long since it went to you (`Enter` shows its question). `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
+- **3 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics aren't listed under **Work**, except while a session checks one;
 - **Events:** the last lines of issuewright's log, in local time;
-- **5 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
+- **4 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
+
+The icons of **Work**, in the list's order:
+
+| Icon | The issue |
+|---|---|
+| `?` | Its session asks you and waits for your answer. |
+| `✗` | Its session ended: the window is gone. |
+| `»` | Merging: handed to GitHub's auto-merge. |
+| `✓` | Approved. |
+| `↺` | The review requested changes. |
+| `◆` | Waits for your review, in a repository without `auto_merge`. |
+| `◇` | In review; with a slot, a reviewer session is on it. |
+| `◐` | In CI. |
+| `◎` | An epic being checked. |
+| `●` | A session implements it. |
+| `·` | Its session is done, and its window about to close. |
+| `○` | Ready, waiting for pickup: it starts at the next free slot. |
+
+Within a phase, the oldest comes first. The time is how long ago the session started or asked you; without a running session, how long ago issuewright's log last said something about the issue, so what sits still stands out.
 
 `issuewright status --tree` prints the chains of blockers as trees. Each tree starts at the issue a chain ends at and lists the issues waiting on it, directly or through others. `+#12` names an issue's other open blockers, and "also held by" names other ends it waits on. The trees whose end won't move until you act come first; these ends are the `unblock` items of **Needs you**:
 
@@ -105,8 +123,8 @@ Keys:
 
 | Key | What it does |
 |---|---|
-| `Tab`, `Shift+Tab`, `1`–`4` | Pick a pane. |
-| `5` | The Stats tab; `Esc`, `Tab` or `1`–`4` go back. |
+| `Tab`, `Shift+Tab`, `1`–`3` | Pick a pane. |
+| `4` | The Stats tab; `Esc`, `Tab` or `1`–`3` go back. |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move the selection over the pane's issues. |
 | `Enter` | Switch your tmux client to the selected issue's session window. `watch` must run inside tmux. Come back with the tmux prefix and `L`. On an issue at `dispatch:needs-input` without a session, open its question instead. |
 | `o` | Open the issue or PR on GitHub. |
@@ -197,7 +215,7 @@ The next poll frees the slot. The conversation stays resumable with `claude --re
 
 A session decides itself what can be undone (splitting an issue, the order of the work, internal structure) and gives its reason in a comment. It asks you only about what can't: the public API, core services, the data model, deleting things, or a step it can't do without you. When a core service lacks a capability the work needs, the session doesn't build around it: it creates an issue for the capability, records it as a blocker, and leaves its own issue waiting. If that capability changes a public API, a core service or the data model, the new issue goes to `dispatch:needs-input` with the question, not to `dispatch:ready`.
 
-Questions are comments on the issue, in both modes, never dialogs in the terminal. Every question has the same form, short enough to be read aloud and answered with a letter:
+Questions are comments on the issue, in both modes, never dialogs in the terminal: issuewright denies every session the `AskUserQuestion` tool, whatever the config says. Its dialog blocks in the middle of a turn, where `question_timeout_secs` (below) can't see it, so an unanswered one would hold the slot without a limit. Every question has the same form, short enough to be read aloud and answered with a letter:
 
 ```markdown
 **Question:** Should access rules support conditions in general, or only for network interfaces?
@@ -220,7 +238,7 @@ Answer in a comment and set `dispatch:ready`, or do both [in `issuewright watch`
 
 A session that still ends its turn with a question in the terminal, for example because you were talking to it, holds its slot until you answer. A turn that ends while the session still has work means it's waiting for you: its `Stop` hook marks the slot as waiting, and a `UserPromptSubmit` hook (`issuewright prompt-hook`) clears the mark when anyone answers, in the terminal or the Claude app. A turn that ends while one of the session's background shells or agents still runs is not a wait: the hook reads the session's transcript, sets no mark (and clears an old one), and Claude Code starts the next turn when the task reports back. Input the hook doesn't see, such as a `!` shell command typed into the session, restarts the wait too: issuewright reads the newest input in the session's transcript, which tool results and background tasks reporting back are not. `issuewright watch` shows such a session as "asks you".
 
-When nobody answers within `question_timeout_secs` (default 900; 0 waits forever), issuewright types a message into the session: commit and push the work worth keeping, write the question as a comment on the issue in the form above, set `dispatch:needs-input`, and stop. The Stop hook then closes the window, and the slot is free for other work. From there it goes on like any other question.
+That covers every question left in the terminal, since a session can only ask there by ending its turn. When nobody answers within `question_timeout_secs` (default 900; 0 waits forever), issuewright types a message into the session: commit and push the work worth keeping, write the question as a comment on the issue in the form above, set `dispatch:needs-input`, and stop. The Stop hook then closes the window, and the slot is free for other work. From there it goes on like any other question.
 
 ### Waiting for CI without a slot
 
@@ -363,7 +381,7 @@ Sessions must not reach production. Scrubbing the environment alone doesn't achi
    - The home directory is read-only, except the slot, its temp dir, the base clone's `.git` and `CARGO_HOME`. `CARGO_HOME/bin` and the directory of issuewright's own binary stay read-only even so: what is in them runs outside the sandbox, as issuewright's hooks do.
    - Network access goes only through a proxy that allows `allowed_domains`: GitHub and the package registries by default. Plain `ssh` and connections to internal hosts fail.
 2. **Read rules.** `Read(...)` deny rules block the same paths for Claude's file tools.
-3. **Deny rules.** Built in: `gh pr merge`, `gh workflow run`, `gh run rerun`, `gh api …dispatches…`/`…merge…`, and pushes to `main`/`master`, because a merge or a workflow dispatch can deploy. Add your own, such as `kubectl`, `helm` or `ansible-playbook`, with `session.deny` and per repository with `deny`.
+3. **Deny rules.** Built in: `gh pr merge`, `gh workflow run`, `gh run rerun`, `gh api …dispatches…`/`…merge…`, and pushes to `main`/`master`, because a merge or a workflow dispatch can deploy. Add your own, such as `kubectl`, `helm` or `ansible-playbook`, with `session.deny` and per repository with `deny`. `AskUserQuestion` is always denied, also with `builtin_deny = false` or raw settings of your own (see [Questions](#questions)).
 
    Allow rules let a session's routine steps through without a prompt, and in `auto` mode without the classifier, which otherwise refuses some of them now and then: reading CI (`gh pr checks`, `gh run view`, `gh api repos/…/actions/…`), viewing, creating and commenting on PRs and issues, `gh issue edit`, and `git push --force-with-lease`. The deny rules still win over them. `session.builtin_allow = false` drops them. A rule matches only a command on its own: one with a heredoc, `cd`, `&&`, `;` or a pipe still goes to the classifier. So the system prompt of implementing sessions tells them to create issues, in their own repository or another one (a follow-up, or the console or SDK change an API change calls for), as `gh issue create --repo <owner/name> … --body-file <file>` alone. Earlier sessions wrote the body in a heredoc, and the classifier refused about one in eight of those calls, most often a ticket in another repository, as information leakage.
 4. **issuewright's session commands.** A few steps a session needs, the sandbox or the deny rules keep it from doing. issuewright offers them as `issuewright session …`, which runs outside the sandbox and does one fixed thing to the session's own slot:
@@ -380,7 +398,7 @@ The GitHub token is the remaining risk: it can do whatever its account can. Give
 
 ### Changing the permissions
 
-Nothing above is fixed in the binary; everything can be changed in the config. Sessions also read your own `~/.claude/settings.json`, because `HOME` is kept, so your usual allow rules and default mode apply. issuewright's `--settings` file goes on top of them, and Claude Code merges permission lists across files.
+Except for the denied `AskUserQuestion`, nothing above is fixed in the binary; everything can be changed in the config. Sessions also read your own `~/.claude/settings.json`, because `HOME` is kept, so your usual allow rules and default mode apply. issuewright's `--settings` file goes on top of them, and Claude Code merges permission lists across files.
 
 | To... | Set |
 |---|---|
