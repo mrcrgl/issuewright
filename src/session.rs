@@ -823,7 +823,7 @@ pub fn interactive_argv(
     (model, effort): (Option<&str>, Option<&str>),
     (name, start): (&str, &Start),
     settings_path: &Path,
-    (prompt, system): (&str, Option<&str>),
+    (prompt, system_file): (&str, Option<&Path>),
     permission_mode: Option<&str>,
 ) -> Vec<String> {
     let mut argv = vec!["env".to_string(), "-i".to_string()];
@@ -848,8 +848,13 @@ pub fn interactive_argv(
     if let Some(p) = permission_mode {
         argv.extend(["--permission-mode".into(), p.to_string()]);
     }
-    if let Some(s) = system {
-        argv.extend(["--append-system-prompt".into(), s.to_string()]);
+    // From a file: tmux refuses a command line over about 16 KiB, and the
+    // system prompt alone comes close to that.
+    if let Some(f) = system_file {
+        argv.extend([
+            "--append-system-prompt-file".into(),
+            f.to_string_lossy().into_owned(),
+        ]);
     }
     argv.push("--".into());
     argv.push(prompt.to_string());
@@ -1568,7 +1573,7 @@ deny = ["Bash(rm -rf *)"]
                 (None, None),
                 ("app#7", s),
                 Path::new("s.json"),
-                ("go", Some("tools")),
+                ("go", Some(Path::new("system.md"))),
                 None,
             )
         };
@@ -1579,7 +1584,7 @@ deny = ["Bash(rm -rf *)"]
         assert_eq!(resumed.last().map(String::as_str), Some("go"));
         assert!(
             new.windows(2)
-                .any(|w| w == ["--append-system-prompt", "tools"])
+                .any(|w| w == ["--append-system-prompt-file", "system.md"])
         );
     }
 

@@ -1265,14 +1265,19 @@ impl Daemon {
             gh_config: Some(slot.gh_config.clone()),
         })?;
         env.insert(crate::tools::KEY_ENV.into(), key);
-        let system = system_prompt(kind, &issuewright);
+        let system_path =
+            self.state
+                .session_dir()
+                .join(format!("{}-{}.system.md", repo.short(), index));
+        std::fs::write(&system_path, system_prompt(kind, &issuewright))
+            .with_context(|| format!("writing {}", system_path.display()))?;
         let argv = session::interactive_argv(
             &self.claude,
             &env,
             session::model_effort(repo, kind),
             (name, &l.start),
             &settings_path,
-            (prompt, Some(&system)),
+            (prompt, Some(&system_path)),
             session::permission_mode(&self.cfg, repo),
         );
         tmux::new_window(&self.cfg.tmux_session, name, &slot.dir, &argv)
