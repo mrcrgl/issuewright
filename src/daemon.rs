@@ -1597,6 +1597,19 @@ impl Daemon {
                     continue;
                 }
             };
+            match self.review_gate(&pr.r) {
+                Ok(ReviewGate::Start) => {}
+                Ok(ReviewGate::Wait) => continue,
+                Ok(ReviewGate::Rebase) => {
+                    let res = self.rebase_before_review(issue, &repo, &pr, &pr.head_sha, REVIEW);
+                    self.attempted(issue.r(), res, "resuming the session to rebase");
+                    continue;
+                }
+                Err(e) => {
+                    self.attempted::<()>(issue.r(), Err(e), "checking for conflicts");
+                    continue;
+                }
+            }
             let template = session::load_template(&self.cfg, Kind::Review)?;
             let started = self.claim_review(&issue.status, &repo, &pr, |branch, review| {
                 session::render_review_prompt(
@@ -1666,6 +1679,29 @@ impl Daemon {
                 )?;
                 continue;
             }
+            match self.review_gate(r) {
+                Ok(ReviewGate::Start) => {}
+                Ok(ReviewGate::Wait) => continue,
+                Ok(ReviewGate::Rebase) => {
+                    // It closes no issue, so no session is known to have
+                    // written it.
+                    let res = self.hand_back(
+                        r,
+                        REVIEW,
+                        &format!(
+                            "This PR at `{}` conflicts with the default branch, so it can't merge, and issuewright \
+                             didn't start a review. Rebase it, then replace `{NEEDS_INPUT}` with `{REVIEW}`.",
+                            p.pr.head_sha
+                        ),
+                    );
+                    self.attempted(r, res, "handing the PR back to rebase");
+                    continue;
+                }
+                Err(e) => {
+                    self.attempted::<()>(r, Err(e), "checking for conflicts");
+                    continue;
+                }
+            }
             let template = session::load_pr_review_template(&self.cfg)?;
             let started = self.claim_review(&p.status, &repo, &p.pr, |branch, review| {
                 session::render_pr_review_prompt(
@@ -1681,6 +1717,12 @@ impl Daemon {
             self.attempted(r, started, "starting the review");
         }
         Ok(())
+    }
+
+    /// Whether `pr` can be reviewed now, asked right before the review: the
+    /// default branch may have moved since CI turned green.
+    fn review_gate(&self, pr: &IssueRef) -> Result<ReviewGate> {
+        Ok(review_gate(&self.gh.mergeable(pr)?.0))
     }
 
     /// Starts a reviewer session on `pr`. `subject` holds the labels: the
@@ -1806,8 +1848,10 @@ impl Daemon {
 
     /// Watches the checks of the PRs of `dispatch:ci` issues, which no
     /// session holds a slot for. Green: `dispatch:review`, so the review
-    /// starts. Red: resumes the conversation that pushed, with the failed
-    /// checks. Still running: waits for the next poll.
+    /// starts, unless the PR conflicts with the default branch: then it
+    /// resumes the conversation that pushed to rebase first. Red: resumes
+    /// that conversation with the failed checks. Still running: waits for
+    /// the next poll.
     fn check_ci(&self, snap: &Snapshot) -> Result<()> {
         let waiting: Vec<&Issue> = snap
             .issues
@@ -1867,18 +1911,11 @@ impl Daemon {
         if verdict == CiVerdict::Pending || !self.still_waits_for_ci(r) {
             return Ok(());
         }
-        // GitHub runs no workflow on a PR that conflicts with its base, so
-        // "no checks" there means "no CI yet", not "a repository without CI".
-        let mut conflicts = false;
-        if verdict == CiVerdict::Green && checks.state.is_none() {
-            match self.gh.mergeable(&pr.r)?.0.as_str() {
-                "CONFLICTING" => conflicts = true,
-                // GitHub hasn't computed it yet; ask again next poll.
-                "UNKNOWN" => return Ok(()),
-                _ => {}
-            }
+        let next = after_ci(&verdict, || Ok(self.gh.mergeable(&pr.r)?.0))?;
+        if next == AfterCi::Wait {
+            return Ok(());
         }
-        if verdict == CiVerdict::Green && !conflicts {
+        if next == AfterCi::Review {
             self.gh.edit_labels(r, &[REVIEW], &[CI])?;
             let what = if checks.state.is_some() {
                 "CI is green"
@@ -1900,27 +1937,8 @@ impl Daemon {
             .repo(&r.repo)
             .context("repo not configured")?
             .clone();
-        if conflicts {
-            let wake = Wake::Conflicts {
-                head_sha: &checks.head_sha,
-                approved: false,
-            };
-            return match w.sessions.get(&key).cloned() {
-                Some(conv) if self.has_capacity(&repo)? => {
-                    self.resume(issue, &repo, &pr, &conv, &wake)
-                }
-                Some(_) => Ok(()),
-                None => self.hand_back(
-                    r,
-                    CI,
-                    &format!(
-                        "{}\n\nissuewright has no session of this issue to resume (it started before issuewright \
-                         recorded them). {}",
-                        wake.what(&pr.r),
-                        wake.by_hand()
-                    ),
-                ),
-            };
+        if next == AfterCi::Rebase {
+            return self.rebase_before_review(issue, &repo, &pr, &checks.head_sha, CI);
         }
         let Some(conv) = w.sessions.get(&key).cloned() else {
             return self.hand_back(
@@ -1938,6 +1956,46 @@ impl Daemon {
             return Ok(());
         }
         self.resume(issue, &repo, &pr, &conv, &Wake::CiFailed(&checks))
+    }
+
+    /// Resumes the session that wrote `pr`, which conflicts with the default
+    /// branch, to rebase it before anyone reviews it. Without a free slot it
+    /// waits; without a session to resume the issue goes to you. `from` is
+    /// the label the issue carries: `dispatch:ci` or `dispatch:review`.
+    fn rebase_before_review(
+        &self,
+        issue: &Issue,
+        repo: &RepoConfig,
+        pr: &PullRequest,
+        head_sha: &str,
+        from: &'static str,
+    ) -> Result<()> {
+        let r = issue.r();
+        let wake = Wake::Conflicts {
+            head_sha,
+            approved: false,
+            from,
+        };
+        let conv = self
+            .state
+            .ci_watch()?
+            .sessions
+            .get(&History::key(r))
+            .cloned();
+        match conv {
+            Some(conv) if self.has_capacity(repo)? => self.resume(issue, repo, pr, &conv, &wake),
+            Some(_) => Ok(()),
+            None => self.hand_back(
+                r,
+                from,
+                &format!(
+                    "{}\n\nissuewright has no session of this issue to resume (it started before issuewright \
+                     recorded them). {}",
+                    wake.what(&pr.r),
+                    wake.by_hand()
+                ),
+            ),
+        }
     }
 
     /// Resumes the conversation `conv` of `issue` for `wake`: in its old slot
@@ -1997,20 +2055,20 @@ impl Daemon {
                 branch: &reset.branch,
                 moved_from,
             }),
-            Wake::Conflicts { head_sha, approved } => {
-                session::render_rebase_prompt(&session::RebaseVars {
-                    mode: self.opts.mode,
-                    repo: &r.repo,
-                    number: r.number,
-                    pr: &pr.r,
-                    head_sha,
-                    default_branch: &reset.default_branch,
-                    approved: *approved,
-                    dir: &slot.dir,
-                    branch: &reset.branch,
-                    moved_from,
-                })
-            }
+            Wake::Conflicts {
+                head_sha, approved, ..
+            } => session::render_rebase_prompt(&session::RebaseVars {
+                mode: self.opts.mode,
+                repo: &r.repo,
+                number: r.number,
+                pr: &pr.r,
+                head_sha,
+                default_branch: &reset.default_branch,
+                approved: *approved,
+                dir: &slot.dir,
+                branch: &reset.branch,
+                moved_from,
+            }),
             Wake::ChangesRequested { head_sha, round } => {
                 session::render_changes_requested_prompt(&session::ChangesRequestedVars {
                     mode: self.opts.mode,
@@ -2027,7 +2085,7 @@ impl Daemon {
             }
         };
         let name = r.short();
-        self.gh.edit_labels(r, &[RUNNING], wake.removes())?;
+        self.gh.edit_labels(r, &[RUNNING], &wake.removes())?;
         let started = self.launch(
             repo,
             &slot,
@@ -2147,6 +2205,7 @@ impl Daemon {
         let wake = Wake::Conflicts {
             head_sha: &pr.head_sha,
             approved: true,
+            from: MERGING,
         };
         match conv {
             Some(c) => self.resume(issue, &repo, &pr, &c, &wake),
@@ -2636,9 +2695,13 @@ enum Wake<'a> {
     CiFailed(&'a Checks),
     /// The PR at `head_sha` conflicts with the default branch. Approved, the
     /// issue was `dispatch:merging` and its auto-merge is off now; otherwise
-    /// it was `dispatch:ci`, with no checks because GitHub runs none on a PR
-    /// that can't merge.
-    Conflicts { head_sha: &'a str, approved: bool },
+    /// nobody reviewed it yet. `from` is the label the issue carried:
+    /// `dispatch:merging`, or `dispatch:ci` or `dispatch:review`.
+    Conflicts {
+        head_sha: &'a str,
+        approved: bool,
+        from: &'static str,
+    },
     /// The reviewer requested changes on the PR at `head_sha`; the issue was
     /// `dispatch:changes-requested`. `round` counts from 1.
     ChangesRequested { head_sha: &'a str, round: u32 },
@@ -2653,10 +2716,7 @@ impl Wake<'_> {
     fn label(&self) -> &'static str {
         match self {
             Wake::CiFailed(_) => CI,
-            Wake::Conflicts { approved: true, .. } => MERGING,
-            Wake::Conflicts {
-                approved: false, ..
-            } => CI,
+            Wake::Conflicts { from, .. } => from,
             Wake::ChangesRequested { .. } => CHANGES,
         }
     }
@@ -2664,14 +2724,13 @@ impl Wake<'_> {
     /// The labels the resumed session no longer carries. A reviewer that
     /// requested changes may have left `dispatch:review`; the session would
     /// then count as done at once.
-    fn removes(&self) -> &'static [&'static str] {
+    fn removes(&self) -> Vec<&'static str> {
         match self {
-            Wake::CiFailed(_) => &[CI],
-            Wake::Conflicts { approved: true, .. } => &[MERGING],
-            Wake::Conflicts {
-                approved: false, ..
-            } => &[CI],
-            Wake::ChangesRequested { .. } => &[CHANGES, REVIEW],
+            Wake::CiFailed(_) => vec![CI],
+            // An approval nobody asked for doesn't outlive the rebase.
+            Wake::Conflicts { from: REVIEW, .. } => vec![REVIEW, APPROVED],
+            Wake::Conflicts { from, .. } => vec![from],
+            Wake::ChangesRequested { .. } => vec![CHANGES, REVIEW],
         }
     }
 
@@ -2686,13 +2745,15 @@ impl Wake<'_> {
             Wake::Conflicts {
                 head_sha,
                 approved: false,
+                ..
             } => format!(
-                "{pr} at `{head_sha}` conflicts with the default branch. GitHub runs no CI on a pull request that \
-                 can't merge, so it has no checks to review it by."
+                "{pr} at `{head_sha}` conflicts with the default branch, so it can't merge. It gets its review once \
+                 it's rebased and CI is green on the rebased commit."
             ),
             Wake::Conflicts {
                 head_sha,
                 approved: true,
+                ..
             } => format!(
                 "{pr} was approved at `{head_sha}`, but it conflicts with the default branch, so it can't merge. \
                  issuewright turned its auto-merge off, so a rebased commit can't merge on the old approval."
@@ -2762,6 +2823,53 @@ pub fn ci_verdict(state: Option<&str>, waited: chrono::Duration) -> CiVerdict {
         None if waited >= chrono::Duration::seconds(NO_CHECKS_GRACE_SECS) => CiVerdict::Green,
         None => CiVerdict::Pending,
     }
+}
+
+/// Whether a review of a PR is worth starting.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewGate {
+    Start,
+    /// It conflicts with the default branch: the rebased commit would need
+    /// another review.
+    Rebase,
+    /// GitHub hasn't computed it yet; ask again next poll.
+    Wait,
+}
+
+/// The gate for GitHub's `mergeable` state of a PR.
+pub fn review_gate(mergeable: &str) -> ReviewGate {
+    match mergeable {
+        "CONFLICTING" => ReviewGate::Rebase,
+        "UNKNOWN" => ReviewGate::Wait,
+        _ => ReviewGate::Start,
+    }
+}
+
+/// What happens to a `dispatch:ci` PR next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterCi {
+    Wait,
+    Fix,
+    Review,
+    Rebase,
+}
+
+/// The step after `verdict`. Asks for the PR's `mergeable` state only once CI
+/// is green, with checks or without: GitHub runs no workflow on a PR that
+/// conflicts, so "no checks" can also mean "no CI yet".
+pub fn after_ci(
+    verdict: &CiVerdict,
+    mergeable: impl FnOnce() -> Result<String>,
+) -> Result<AfterCi> {
+    Ok(match verdict {
+        CiVerdict::Pending => AfterCi::Wait,
+        CiVerdict::Red => AfterCi::Fix,
+        CiVerdict::Green => match review_gate(&mergeable()?) {
+            ReviewGate::Start => AfterCi::Review,
+            ReviewGate::Rebase => AfterCi::Rebase,
+            ReviewGate::Wait => AfterCi::Wait,
+        },
+    })
 }
 
 fn failed_list(c: &Checks) -> String {
@@ -3224,7 +3332,7 @@ mod tests {
             round: 2,
         };
         assert_eq!(w.label(), CHANGES);
-        assert_eq!(w.removes(), &[CHANGES, REVIEW]);
+        assert_eq!(w.removes(), [CHANGES, REVIEW]);
         assert!(w.what(&pr).contains("round 2 of at most 3"));
         assert_eq!(
             w.log(&pr),
@@ -3257,6 +3365,46 @@ mod tests {
         // No checks yet: maybe not registered; after the grace, none exist.
         assert_eq!(ci_verdict(None, s(10)), CiVerdict::Pending);
         assert_eq!(ci_verdict(None, s(NO_CHECKS_GRACE_SECS)), CiVerdict::Green);
+    }
+
+    #[test]
+    fn green_ci_leads_to_a_review_only_without_a_conflict() {
+        let waited = chrono::Duration::seconds(NO_CHECKS_GRACE_SECS);
+        // With green checks as much as without any.
+        for state in [Some("SUCCESS"), None] {
+            let next = |m: &str| after_ci(&ci_verdict(state, waited), || Ok(m.into())).unwrap();
+            assert_eq!(next("CONFLICTING"), AfterCi::Rebase, "{state:?}");
+            assert_eq!(next("UNKNOWN"), AfterCi::Wait, "{state:?}");
+            assert_eq!(next("MERGEABLE"), AfterCi::Review, "{state:?}");
+        }
+        // Red or running: a conflict doesn't matter yet, so it isn't asked.
+        let unasked = |v| after_ci(&v, || panic!("asked for mergeable")).unwrap();
+        assert_eq!(unasked(CiVerdict::Red), AfterCi::Fix);
+        assert_eq!(unasked(CiVerdict::Pending), AfterCi::Wait);
+        // A failed lookup doesn't pass for "no conflict".
+        assert!(after_ci(&CiVerdict::Green, || bail!("HTTP 502")).is_err());
+    }
+
+    #[test]
+    fn a_conflict_at_review_start_sends_the_pr_back_to_rebase() {
+        assert_eq!(review_gate("CONFLICTING"), ReviewGate::Rebase);
+        assert_eq!(review_gate("UNKNOWN"), ReviewGate::Wait);
+        assert_eq!(review_gate("MERGEABLE"), ReviewGate::Start);
+
+        let pr = IssueRef::new("acme/app", 9);
+        let wake = |from| Wake::Conflicts {
+            head_sha: "abc1234def",
+            approved: false,
+            from,
+        };
+        // The resumed session must not keep dispatch:review: it would count
+        // as done at once.
+        let w = wake(REVIEW);
+        assert_eq!(w.label(), REVIEW);
+        assert_eq!(w.removes(), [REVIEW, APPROVED]);
+        assert_eq!(w.task(), "rebase it");
+        assert!(!w.what(&pr).contains("approved"), "{}", w.what(&pr));
+        assert_eq!(wake(CI).removes(), [CI]);
     }
 
     #[test]

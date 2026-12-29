@@ -30,7 +30,8 @@ pub enum Kind {
     CiGreen,
     /// CI failed and issuewright resumed the session to fix it.
     CiRed,
-    /// The approved PR conflicted and issuewright resumed the session to rebase.
+    /// The PR conflicted, before its review or after its approval, and
+    /// issuewright resumed the session to rebase.
     Conflict,
     Approved,
     /// The reviewer asked for changes.

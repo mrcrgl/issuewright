@@ -33,15 +33,20 @@ flowchart TD
     I1 --> I2{"Own failure,<br/>under 3 rounds?"}
     I2 -- "yes" --> I3["Reads failed logs, fixes, pushes"] --> H1
     I2 -- "no" --> NI
-    I -- "green, or no checks<br/>after 3 minutes" --> M["issuewright comments,<br/>dispatch:review"]
+    I -- "green, or no checks<br/>after 3 minutes" --> I4{"PR conflicts with<br/>the default branch?"}
+    I4 -- "GitHub still computing it" --> I4
+    I4 -- "yes, and a slot is free" --> I5["issuewright resumes the session that wrote it<br/>to rebase; dispatch:running"]
+    I5 --> H1
+    I4 -- "no" --> M["issuewright comments,<br/>dispatch:review"]
 
     NI["dispatch:needs-input<br/>comment says why"] --> NI2(["You answer in the issue<br/>and set dispatch:ready"]) --> A
 
     M --> N{"auto_merge on the repo<br/>and review app installed?"}
     N -- "no" --> O(["You review and merge the PR"])
-    N -. "yes" .-> R
+    N -. "yes" .-> R0
 
     subgraph RM ["Review and merge (auto_merge)"]
+        R0{"PR conflicts with the<br/>default branch by now?"} -- "no" --> R
         R["issuewright starts a reviewer session<br/>on the PR's head commit,<br/>acting as the review app"] --> S{"Verdict"}
         S -- "approving review<br/>+ dispatch:approved" --> S1{"App's latest review<br/>approves that commit?"}
         S1 -- "no" --> NI3
@@ -61,6 +66,7 @@ flowchart TD
         V1 --> V2["Session rebases, resolves,<br/>force-pushes with lease<br/>dispatch:ci: CI, then a fresh review"]
     end
 
+    R0 -- "yes: no review yet" --> I5
     S2 -- "waits on its blockers; then a session<br/>rebases the open PR, re-checks it" --> B
     O --> W(["PR merged, issue closed by Closes #N"])
     V --> W
@@ -91,10 +97,10 @@ flowchart TD
     P3a -- "yes" --> P3b["dispatch:needs-input + comment"]
     P3a -- "no" --> P4
     P3b --> P4
-    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>red: resume the session that pushed"]
+    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>green but conflicting: resume the session to rebase<br/>red: resume the session that pushed"]
     P4a --> P4b["Check dispatch:merging PRs<br/>conflicting: auto-merge off,<br/>resume the session to rebase"]
     P4b --> P4c["Sessions whose question waited question_timeout_secs:<br/>told to move it to GitHub and stop"]
-    P4c --> P5["Start reviews (auto_merge repos<br/>with the review app installed)<br/>for dispatch:review issues with no session"]
+    P4c --> P5["Start reviews (auto_merge repos<br/>with the review app installed)<br/>for dispatch:review issues with no session<br/>conflicting: resume the session to rebase instead"]
     P5 --> P5a["Start epic checks for epics<br/>whose sub-issues are all closed"]
     P5a --> P6["Schedule dispatch:ready issues"]
     P6 --> P7["Comment once on unresolvable blockers<br/>and on type:epic issues without sub-issues"]

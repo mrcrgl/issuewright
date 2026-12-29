@@ -237,8 +237,8 @@ pub fn render_ci_failed_prompt(v: &CiFailedVars) -> String {
         .replace("{moved_note}", &moved_note(v.moved_from))
 }
 
-/// Variables of the message that resumes a session to rebase its approved
-/// PR, which conflicts with the default branch.
+/// Variables of the message that resumes a session to rebase its PR,
+/// which conflicts with the default branch.
 pub struct RebaseVars<'a> {
     pub repo: &'a str,
     pub mode: Mode,
@@ -246,8 +246,8 @@ pub struct RebaseVars<'a> {
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
     pub default_branch: &'a str,
-    /// Whether the PR was approved (`dispatch:merging`), rather than
-    /// waiting for CI that GitHub never ran because of the conflict.
+    /// Whether the PR was approved (`dispatch:merging`), rather than still
+    /// waiting for its review.
     pub approved: bool,
     pub dir: &'a Path,
     pub branch: &'a str,
@@ -259,8 +259,8 @@ pub fn render_rebase_prompt(v: &RebaseVars) -> String {
         "{pr} was approved at `{head_sha}`, but it conflicts with `{default_branch}`, so it can't merge. \
          issuewright turned its auto-merge off, so nothing merges before the rebased PR is reviewed again."
     } else {
-        "{pr} at `{head_sha}` conflicts with `{default_branch}`. GitHub runs no CI on a pull request that \
-         can't merge, so it has no checks and can't be reviewed until it's rebased."
+        "{pr} at `{head_sha}` conflicts with `{default_branch}`, so it can't merge. The review \
+         starts once the PR is rebased and CI is green on the rebased commit."
     };
     REBASE_PROMPT
         .replace("{situation}", situation)
@@ -1305,7 +1305,7 @@ deny = ["Bash(rm -rf *)"]
         };
         let unreviewed = render(false);
         assert!(
-            unreviewed.contains("acme/app#9 at `abc123` conflicts with `main`. GitHub runs no CI")
+            unreviewed.contains("acme/app#9 at `abc123` conflicts with `main`, so it can't merge.")
         );
         assert!(!unreviewed.contains("approved"));
         assert!(
