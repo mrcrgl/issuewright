@@ -345,26 +345,35 @@ impl Gh {
         })
     }
 
-    /// Whether `login`'s latest review of the PR approves exactly `sha`.
-    pub fn approved_at(&self, pr: &IssueRef, login: &str, sha: &str) -> Result<bool> {
+    /// The login this token acts as.
+    pub fn login(&self) -> Result<String> {
+        let v = self.rest("user")?.context("GET /user found no user")?;
+        Ok(v["login"]
+            .as_str()
+            .context("GET /user returned no login")?
+            .to_string())
+    }
+
+    /// The PR's reviews, oldest first, for [`latest_verdict_approves`] and
+    /// [`latest_marker_approves`].
+    pub fn reviews(&self, pr: &IssueRef) -> Result<Vec<Value>> {
         let mut cmd = self.gh();
         cmd.args([
             "api",
             "--paginate",
             &format!("repos/{}/pulls/{}/reviews", pr.repo, pr.number),
             "--jq",
-            ".[] | {login: .user.login, state, commit_id}",
+            ".[] | {login: .user.login, state, commit_id, body}",
         ]);
         let (ok, out, err) = self.run(cmd, None)?;
         if !ok {
             bail!("reading the reviews of {pr}: {}", err.trim());
         }
-        let reviews: Vec<Value> = out
+        Ok(out
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
-        Ok(latest_verdict_approves(&reviews, login, sha))
+            .collect::<Result<_, _>>()?)
     }
 
     /// Head commits of the merged PRs from `branch` in `repo`.
@@ -638,6 +647,48 @@ pub fn latest_verdict_approves(reviews: &[Value], login: &str, sha: &str) -> boo
         .iter()
         .rfind(|r| r["login"] == login && r["state"] != "COMMENTED" && r["state"] != "PENDING")
         .is_some_and(|r| r["state"] == "APPROVED" && r["commit_id"] == sha)
+}
+
+const MARKER: &str = "<!-- issuewright-review: ";
+
+/// What a reviewer session without the review app decided, in its marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+}
+
+/// The first line of a review comment that carries a verdict on `sha`, for
+/// reviewers without the review app. GitHub doesn't show it.
+pub fn review_marker(verdict: Verdict, sha: &str) -> String {
+    let v = match verdict {
+        Verdict::Approved => "approved",
+        Verdict::ChangesRequested => "changes-requested",
+    };
+    format!("{MARKER}{v} {sha} -->")
+}
+
+/// Whether `login`'s latest verdict approves `sha`, where a verdict is a
+/// review whose first line is a [`review_marker`], or a real change request.
+/// Only the first line counts, so a review can quote a marker. `reviews` is
+/// oldest first.
+pub fn latest_marker_approves(reviews: &[Value], login: &str, sha: &str) -> bool {
+    let first_line = |r: &Value| -> String {
+        let body = r["body"].as_str().unwrap_or_default();
+        body.lines().next().unwrap_or_default().trim().to_string()
+    };
+    reviews
+        .iter()
+        .rfind(|r| {
+            r["login"] == login
+                && r["state"] != "PENDING"
+                && (r["state"] == "CHANGES_REQUESTED" || first_line(r).starts_with(MARKER))
+        })
+        .is_some_and(|r| {
+            r["state"] != "CHANGES_REQUESTED"
+                && r["commit_id"] == sha
+                && first_line(r) == review_marker(Verdict::Approved, sha)
+        })
 }
 
 /// Picks the open PR from the issue's repository that targets its default
@@ -1389,6 +1440,38 @@ exit 0
             "a"
         ));
         assert!(!latest_verdict_approves(&[], bot, "a"));
+    }
+
+    #[test]
+    fn a_marker_approves_only_its_commit_from_its_account() {
+        let r = |login: &str, state: &str, sha: &str, body: &str| json!({"login": login, "state": state, "commit_id": sha, "body": body});
+        let ok = review_marker(Verdict::Approved, "a");
+        let no = review_marker(Verdict::ChangesRequested, "a");
+        let approved = r("me", "COMMENTED", "a", &format!("{ok}\r\nLooks good"));
+        let yes = |rs: &[Value], sha: &str| latest_marker_approves(rs, "me", sha);
+
+        assert!(yes(std::slice::from_ref(&approved), "a"));
+        // No review, no marker, or not on the first line.
+        assert!(!yes(&[], "a"));
+        assert!(!yes(&[r("me", "COMMENTED", "a", "Looks good")], "a"));
+        let quoted = format!("The marker is\n{ok}");
+        assert!(!yes(&[r("me", "COMMENTED", "a", &quoted)], "a"));
+        // Another head commit, a marker naming another commit than the one
+        // it was posted on, or another account.
+        assert!(!yes(std::slice::from_ref(&approved), "b"));
+        assert!(!yes(&[r("me", "COMMENTED", "b", &ok)], "b"));
+        assert!(!yes(&[r("me", "COMMENTED", "b", &ok)], "a"));
+        assert!(!yes(&[r("someone", "COMMENTED", "a", &ok)], "a"));
+        // A later rejection wins, by marker or by a real change request.
+        let rejected = r("me", "COMMENTED", "a", &no);
+        assert!(!yes(&[approved.clone(), rejected.clone()], "a"));
+        assert!(yes(&[rejected, approved.clone()], "a"));
+        let real = r("me", "CHANGES_REQUESTED", "a", "No");
+        assert!(!yes(&[approved.clone(), real], "a"));
+        // A later plain comment, or someone else's rejection, doesn't.
+        let plain = r("me", "COMMENTED", "a", "A nit");
+        let theirs = r("someone", "COMMENTED", "a", &no);
+        assert!(yes(&[approved, plain, theirs], "a"));
     }
 
     #[test]

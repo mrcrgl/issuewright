@@ -2,7 +2,7 @@ issuewright resumed this session: the reviewer requested changes on {pr} at `{he
 
 You are in `{dir}` on branch `{branch}`, at the head you pushed.{moved_note}
 
-1. Read the review and what the reviewer wrote on the issue: `gh pr view {pr_number} --repo {repo} --json reviews,comments` (the latest review requesting changes), its inline comments with `gh api repos/{repo}/pulls/{pr_number}/comments`, and `gh issue view {number} --repo {repo} --comments`.
+1. Read the review and what the reviewer wrote on the issue: `gh pr view {pr_number} --repo {repo} --json reviews,comments` (the latest review requesting changes; a reviewer without the review app posts it as a comment), its inline comments with `gh api repos/{repo}/pulls/{pr_number}/comments`, and `gh issue view {number} --repo {repo} --comments`.
 2. Fix every finding that blocks, the way the issue and the repository's rules ask for it. Fix the nits too when they are cheap and in scope. Don't do more than the issue asks for.
 3. Build and run the tests your changes affect. Commit, and push with a plain `git push`, as a command of its own.
 4. Comment on the issue, finding by finding, what you changed (with the commit), and for anything you deliberately left as it is, why. The next reviewer reads that comment. Then hand the PR back to CI: `gh issue edit {number} --repo {repo} --add-label dispatch:ci --remove-label dispatch:running`, and stop. Once CI is green, a fresh review follows.

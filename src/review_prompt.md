@@ -16,17 +16,17 @@ How to review:
    - If the repository is public (`gh repo view {repo} --json visibility --jq .visibility` prints `PUBLIC`): do the PR's title, body, commit messages or code name a private repository, link to one or its issues, or name internal hostnames or addresses? That blocks: GitHub keeps the text in the history, so it has to be rewritten before merging.
    - Does it need a step against production, a manual migration, or a decision the issue leaves open?
 4. Don't change the code. Don't commit and don't push. A new commit would no longer match `{head_sha}`, and issuewright would refuse to merge.
-5. You act as the review app, not as the PR's author, so your review counts toward the repository's required approvals. Decide on one verdict, then do all of its steps and stop:
+5. {review_as} Decide on one verdict, then do all of its steps and stop:
    - Merge it, only when there is nothing a careful senior reviewer would block on (nits don't block; list them in the review):
-     1. `gh pr review {pr_number} --repo {repo} --approve --body-file -`, starting with the verdict, then findings with file and line.
+     1. {approve}, starting with the verdict, then findings with file and line.
      2. `gh issue edit {number} --repo {repo} --add-label dispatch:approved`.
-     issuewright merges only when your approving review is on exactly `{head_sha}`.
+     issuewright merges only when that review approves exactly `{head_sha}`.
    - Send it back: the PR has real defects or misses parts of the issue, and its author can fix all of them from the issue and your findings alone, without a decision from a person (bugs, missed edge cases, missing tests, broken conventions, a private name in the PR's text):
-     1. `gh pr review {pr_number} --repo {repo} --request-changes --body-file -` with the findings, each with file and line, and what has to change.
+     1. {request_changes} with the findings, each with file and line, and what has to change.
      2. Comment on the issue what has to change and why, then `gh issue edit {number} --repo {repo} --add-label dispatch:changes-requested --remove-label dispatch:review`.
      issuewright resumes the session that wrote the PR with your findings. It pushes, CI runs, and a fresh review follows. After a few rounds without approval, issuewright hands the PR to a person.
    - Don't merge it: for anything that needs production, a decision the issue leaves open, or a person for any other reason, and whenever you are unsure whether the PR can be fixed without one:
-     1. `gh pr review {pr_number} --repo {repo} --request-changes --body-file -` with the findings.
+     1. {request_changes} with the findings.
      2. Comment on the issue what has to change, why, and what a person has to decide, then `gh issue edit {number} --repo {repo} --add-label dispatch:needs-input --remove-label dispatch:review`.
    - Merge it later: the PR has no defect, but it must not merge before other work does. For example, it builds on another PR that isn't merged yet, or it documents or switches on behaviour that isn't live yet. Only when each piece of that work belongs to an open issue that its own PR will close. Otherwise use "don't merge it":
      1. `gh pr review {pr_number} --repo {repo} --comment --body-file -`: the review, and which issues have to land first and why.
