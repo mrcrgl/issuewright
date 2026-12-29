@@ -219,6 +219,65 @@ fragment said on IssueComment { id body createdAt author { login } }"#;
         Ok(parse_open_pr(issue_node, &issue.repo))
     }
 
+    /// What `issuewright watch` shows of an issue or pull request: its text,
+    /// labels, latest comment, sub-issues and open PR, in one query.
+    pub fn issue_details(&self, r: &IssueRef) -> Result<IssueDetails> {
+        let (owner, name) = r.repo.split_once('/').context("repo is not owner/name")?;
+        let query = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      __typename
+      ... on Issue {
+        title body state stateReason createdAt author { login }
+        labels(first: 50) { nodes { name } }
+        comments(last: 1) { nodes { ...said } }
+        subIssuesSummary { total completed }
+        subIssues(first: 50) { nodes { number title state repository { nameWithOwner } labels(first: 20) { nodes { name } } } }
+        closedByPullRequestsReferences(first: 10, includeClosedPrs: false) { nodes { ...pr } }
+      }
+      ... on PullRequest {
+        title body createdAt author { login }
+        labels(first: 50) { nodes { name } }
+        comments(last: 1) { nodes { ...said } }
+        ...pr
+      }
+    }
+  }
+}
+fragment said on IssueComment { id body createdAt author { login } }
+fragment pr on PullRequest {
+  number state isDraft headRefOid baseRefName reviewDecision mergeable
+  repository { nameWithOwner } baseRepository { defaultBranchRef { name } }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+}"#;
+        let vars = json!({ "owner": owner, "name": name, "number": r.number });
+        let (data, errors) = self.graphql(query, vars)?;
+        let v = &data["repository"]["issueOrPullRequest"];
+        if v.is_null() {
+            bail!("{r}: not found; errors: {errors:?}");
+        }
+        parse_details(r, v).with_context(|| r.to_string())
+    }
+
+    /// Closes an issue as `completed` or `not_planned`.
+    pub fn close_issue(&self, r: &IssueRef, reason: &str) -> Result<()> {
+        let mut cmd = self.gh();
+        cmd.args([
+            "api",
+            "-X",
+            "PATCH",
+            &format!("repos/{}/issues/{}", r.repo, r.number),
+            "--input",
+            "-",
+        ]);
+        let input = json!({ "state": "closed", "state_reason": reason }).to_string();
+        let (ok, _, err) = self.run(cmd, Some(&input))?;
+        if !ok {
+            bail!("closing {r}: {}", err.trim());
+        }
+        Ok(())
+    }
+
     /// Removes `label` from an issue or a pull request.
     pub fn remove_label(&self, r: &IssueRef, label: &str) -> Result<()> {
         let mut cmd = self.gh();
@@ -661,6 +720,141 @@ pub struct Comment {
     pub created_at: Timestamp,
 }
 
+/// An issue or pull request as `issuewright watch` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueDetails {
+    pub r: IssueRef,
+    pub is_pr: bool,
+    pub title: String,
+    pub body: String,
+    pub open: bool,
+    /// `COMPLETED`, `NOT_PLANNED`, `DUPLICATE`, ... for an issue.
+    pub state_reason: Option<String>,
+    pub author: String,
+    pub created_at: Option<Timestamp>,
+    pub labels: Vec<String>,
+    pub last_comment: Option<Comment>,
+    /// The first 50, in the epic's order.
+    pub sub_issues: Vec<SubIssue>,
+    pub sub_total: u64,
+    pub sub_closed: u64,
+    /// The open PR from its own repository into the default branch that
+    /// closes it; for a pull request, itself while open.
+    pub pr: Option<PrDetails>,
+}
+
+impl IssueDetails {
+    pub fn has_label(&self, l: &str) -> bool {
+        self.labels.iter().any(|x| x.eq_ignore_ascii_case(l))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubIssue {
+    pub r: IssueRef,
+    pub title: String,
+    pub open: bool,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDetails {
+    pub r: IssueRef,
+    pub draft: bool,
+    pub head_sha: String,
+    /// The head commit's check rollup: `SUCCESS`, `FAILURE`, `PENDING`, ...
+    pub checks: Option<String>,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED`.
+    pub review: Option<String>,
+    /// `MERGEABLE`, `CONFLICTING`, `UNKNOWN`.
+    pub mergeable: Option<String>,
+}
+
+fn label_names(v: &Value) -> Vec<String> {
+    nodes(v, "labels")
+        .iter()
+        .filter_map(|l| l["name"].as_str().map(String::from))
+        .collect()
+}
+
+fn parse_comment(c: &Value) -> Result<Comment> {
+    Ok(Comment {
+        id: str_at(c, &["id"]).context("comment without id")?.into(),
+        // The author is null once the account is deleted.
+        author: str_at(c, &["author", "login"]).unwrap_or("ghost").into(),
+        body: str_at(c, &["body"]).unwrap_or_default().into(),
+        created_at: time_at(c, "createdAt")?.context("comment without createdAt")?,
+    })
+}
+
+/// A pull request node from the `pr` fragment, when it is open and goes from
+/// `repo` into its default branch.
+fn parse_pr_details(pr: &Value, repo: &str) -> Option<PrDetails> {
+    let open = str_at(pr, &["state"]) == Some("OPEN");
+    let pr_repo = str_at(pr, &["repository", "nameWithOwner"])?;
+    let base = str_at(pr, &["baseRefName"])?;
+    let default = str_at(pr, &["baseRepository", "defaultBranchRef", "name"])?;
+    if !(open && pr_repo.eq_ignore_ascii_case(repo) && base == default) {
+        return None;
+    }
+    let checks = nodes(pr, "commits")
+        .first()
+        .and_then(|c| str_at(c, &["commit", "statusCheckRollup", "state"]))
+        .map(String::from);
+    Some(PrDetails {
+        r: IssueRef::new(pr_repo, pr["number"].as_u64()?),
+        draft: pr["isDraft"].as_bool() == Some(true),
+        head_sha: str_at(pr, &["headRefOid"]).unwrap_or_default().into(),
+        checks,
+        review: str_at(pr, &["reviewDecision"]).map(String::from),
+        mergeable: str_at(pr, &["mergeable"]).map(String::from),
+    })
+}
+
+pub fn parse_details(r: &IssueRef, v: &Value) -> Result<IssueDetails> {
+    let is_pr = str_at(v, &["__typename"]) == Some("PullRequest");
+    let pr = if is_pr {
+        parse_pr_details(v, &r.repo)
+    } else {
+        nodes(v, "closedByPullRequestsReferences")
+            .iter()
+            .find_map(|p| parse_pr_details(p, &r.repo))
+    };
+    let sub_issues = nodes(v, "subIssues")
+        .iter()
+        .filter_map(|s| {
+            Some(SubIssue {
+                r: IssueRef::new(
+                    str_at(s, &["repository", "nameWithOwner"])?,
+                    s["number"].as_u64()?,
+                ),
+                title: str_at(s, &["title"]).unwrap_or_default().into(),
+                open: str_at(s, &["state"]) == Some("OPEN"),
+                labels: label_names(s),
+            })
+        })
+        .collect();
+    Ok(IssueDetails {
+        r: r.clone(),
+        is_pr,
+        title: str_at(v, &["title"]).unwrap_or_default().into(),
+        body: str_at(v, &["body"]).unwrap_or_default().into(),
+        open: str_at(v, &["state"]).context("no state")? == "OPEN",
+        state_reason: str_at(v, &["stateReason"]).map(String::from),
+        author: str_at(v, &["author", "login"]).unwrap_or("ghost").into(),
+        created_at: time_at(v, "createdAt")?,
+        labels: label_names(v),
+        last_comment: nodes(v, "comments")
+            .pop()
+            .map(|c| parse_comment(&c))
+            .transpose()?,
+        sub_issues,
+        sub_total: v["subIssuesSummary"]["total"].as_u64().unwrap_or(0),
+        sub_closed: v["subIssuesSummary"]["completed"].as_u64().unwrap_or(0),
+        pr,
+    })
+}
+
 /// The latest comment of an issue or pull request node that waits for you.
 fn parse_pending_comment(v: &Value) -> Result<Comment> {
     let waits = nodes(v, "labels").iter().any(|l| {
@@ -671,14 +865,7 @@ fn parse_pending_comment(v: &Value) -> Result<Comment> {
     if str_at(v, &["state"]) != Some("OPEN") || !waits {
         bail!("no longer open at {NEEDS_INPUT}");
     }
-    let c = nodes(v, "comments").pop().context("has no comment")?;
-    Ok(Comment {
-        id: str_at(&c, &["id"]).context("comment without id")?.into(),
-        // The author is null once the account is deleted.
-        author: str_at(&c, &["author", "login"]).unwrap_or("ghost").into(),
-        body: str_at(&c, &["body"]).unwrap_or_default().into(),
-        created_at: time_at(&c, "createdAt")?.context("comment without createdAt")?,
-    })
+    parse_comment(&nodes(v, "comments").pop().context("has no comment")?)
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -1373,6 +1560,55 @@ fn parse_pull_request(v: &Value) -> Result<IssueStatus> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn details_of_an_issue_with_its_pr_and_sub_issues() {
+        let v = json!({
+            "__typename": "Issue", "title": "An epic", "body": "text", "state": "OPEN",
+            "stateReason": null, "createdAt": "2026-12-01T10:00:00Z", "author": null,
+            "labels": { "nodes": [{ "name": "dispatch:review" }] },
+            "comments": { "nodes": [{ "id": "c9", "body": "hi", "createdAt": "2026-12-02T10:00:00Z", "author": { "login": "bot" } }] },
+            "subIssuesSummary": { "total": 3, "completed": 1 },
+            "subIssues": { "nodes": [{ "number": 4, "title": "part", "state": "CLOSED", "repository": { "nameWithOwner": "o/a" }, "labels": { "nodes": [] } }] },
+            "closedByPullRequestsReferences": { "nodes": [
+                { "number": 7, "state": "OPEN", "isDraft": false, "headRefOid": "aaa", "baseRefName": "feature",
+                  "repository": { "nameWithOwner": "o/a" }, "baseRepository": { "defaultBranchRef": { "name": "main" } } },
+                { "number": 8, "state": "OPEN", "isDraft": true, "headRefOid": "bbb", "baseRefName": "main",
+                  "reviewDecision": "REVIEW_REQUIRED", "mergeable": "CONFLICTING",
+                  "repository": { "nameWithOwner": "o/a" }, "baseRepository": { "defaultBranchRef": { "name": "main" } },
+                  "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE" } } }] } }
+            ] }
+        });
+        let d = parse_details(&IssueRef::new("o/a", 1), &v).unwrap();
+        assert!(d.open && !d.is_pr && d.has_label(REVIEW));
+        assert_eq!(d.author, "ghost");
+        assert_eq!(d.last_comment.unwrap().id, "c9");
+        assert_eq!((d.sub_total, d.sub_closed, d.sub_issues.len()), (3, 1, 1));
+        assert!(!d.sub_issues[0].open);
+        // Only the PR into the default branch counts.
+        let pr = d.pr.unwrap();
+        assert_eq!(pr.r.number, 8);
+        assert!(pr.draft);
+        assert_eq!(pr.checks.as_deref(), Some("FAILURE"));
+        assert_eq!(pr.mergeable.as_deref(), Some("CONFLICTING"));
+    }
+
+    #[test]
+    fn a_pull_request_is_its_own_pr_while_open() {
+        let pr = |state: &str| {
+            json!({
+                "__typename": "PullRequest", "title": "t", "body": "", "state": state,
+                "number": 5, "isDraft": false, "headRefOid": "ccc", "baseRefName": "main",
+                "repository": { "nameWithOwner": "o/a" }, "baseRepository": { "defaultBranchRef": { "name": "main" } },
+                "labels": { "nodes": [] }, "comments": { "nodes": [] }
+            })
+        };
+        let d = parse_details(&IssueRef::new("o/a", 5), &pr("OPEN")).unwrap();
+        assert!(d.is_pr && d.open);
+        assert_eq!(d.pr.unwrap().head_sha, "ccc");
+        let d = parse_details(&IssueRef::new("o/a", 5), &pr("MERGED")).unwrap();
+        assert!(!d.open && d.pr.is_none());
+    }
     use super::*;
 
     #[test]

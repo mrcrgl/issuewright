@@ -1,7 +1,6 @@
 //! issuewright: polls GitHub for issues labeled `dispatch:ready` and starts one
 //! fresh Claude Code session per issue in a warm worktree slot.
 
-mod answer;
 mod app;
 mod body;
 mod config;
@@ -13,6 +12,7 @@ mod graph;
 mod health;
 mod hook;
 mod model;
+mod overlay;
 mod question;
 mod rollout;
 mod scheduler;
