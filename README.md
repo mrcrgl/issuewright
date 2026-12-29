@@ -75,13 +75,13 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 
 ### Watching issuewright
 
-`issuewright watch` is a screen to keep open beside the daemon. It reads what the daemon writes (`status.json`, the slot locks, the log) and the slots' transcripts, asks tmux which windows are alive, calls no GitHub API and changes nothing. It shows:
+`issuewright watch` is a screen to keep open beside the daemon. It reads what the daemon writes (`status.json`, the slot locks, the log) and the slots' transcripts, and asks tmux which windows are alive. It calls GitHub only when you open a question with `Enter`, to show it and to send your answer (see [Answering in `watch`](#answering-in-watch)). It shows:
 
 - the tabs (`Live`, `Stats`), the last poll, slots in use and sessions asking you;
 - the ready work by what it waits on: **qualified** (nothing in its way, it starts as slots free up), **behind work in flight** (it waits only on blockers that move on their own), and their sum, the work that gets done **without you**. Then what's **held** by stuck chains, the issues that **need you** (`dispatch:needs-input`), the ones **parked** with `status:blocked`, and those **in flight** (running, in CI, in review, merging);
 - today's numbers from the log: sessions started, PRs handed to CI, CI failures, approvals, closed issues, and handbacks to you. Next to them is a sparkline of busy slots over the last day, one character per half hour;
 - **1 Work:** every issue that holds a slot, is in flight or waits for a slot, one line each: an icon for where it stands (below), the slot its session holds, the issue, for how long, and its title. The bottom border names the icons in use and counts them, and the title shows how many slots are taken. A red `!` marks a slot set aside because preparing it failed, with its last error. The free slots share one line, above the issues waiting for one. Ready issues behind a blocker aren't listed; the line with the ready work counts them. It fits half a screen: a title that is too long ends in `…`;
-- **2 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there), with when issuewright will move its question to GitHub. `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
+- **2 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there), with when issuewright will move its question to GitHub. `answer`: an issue at `dispatch:needs-input`, with how long since it went to you (`Enter` shows its question). `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
 - **3 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics aren't listed under **Work**, except while a session checks one;
 - **Events:** the last lines of issuewright's log, in local time;
 - **4 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
@@ -126,10 +126,24 @@ Keys:
 | `Tab`, `Shift+Tab`, `1`–`3` | Pick a pane. |
 | `4` | The Stats tab; `Esc`, `Tab` or `1`–`3` go back. |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move the selection over the pane's issues. |
-| `Enter` | Switch your tmux client to the selected issue's session window. `watch` must run inside tmux. Come back with the tmux prefix and `L`. |
+| `Enter` | Switch your tmux client to the selected issue's session window. `watch` must run inside tmux. Come back with the tmux prefix and `L`. On an issue at `dispatch:needs-input` without a session, open its question instead. |
 | `o` | Open the issue or PR on GitHub. |
 | `r` | Reload now (it reloads every 2 seconds anyway). |
 | `q` | Quit. |
+
+#### Answering in `watch`
+
+`Enter` on an issue at `dispatch:needs-input` whose session is gone opens an overlay with the latest comment on the issue. When that is a question in [the usual form](#questions), each option is a button:
+
+| Key | What it does |
+|---|---|
+| `A`, `B`, `C`, or `←`/`→` | Pick an option. Nothing is picked at first. |
+| `Enter` | Send the picked option as a comment, and swap `dispatch:needs-input` for `dispatch:ready`. |
+| `↑`/`↓`, `PgUp`/`PgDn` | Scroll the question and its context. |
+| `o` | Open the issue on GitHub, for an answer in your own words. |
+| `Esc` | Close without answering. |
+
+The answer is posted with the account issuewright uses (`gh_user`). If someone commented or released the issue since the overlay opened, nothing is sent. Other comments, such as why a merge failed, are shown without buttons: what they need differs from case to case.
 
 ### Throughput and efficiency
 
@@ -218,7 +232,7 @@ What the session found, the trade-offs, links.
 
 The first option is always the recommended one, and the words are in the issue's language. The session then pushes its work, sets `dispatch:needs-input` and exits, which frees the slot. The rules and the form are in [`src/questions.md`](src/questions.md), which issuewright appends to the system prompt of every session, also with templates of your own.
 
-Answer in a comment and set `dispatch:ready`. The next claim resumes that conversation instead of starting a fresh one: in its old slot if that one is free and healthy, otherwise in another one with the transcript copied. It starts on the branch it pushed, with a message to read the answer and carry on ([`src/answered_prompt.md`](src/answered_prompt.md)). The claim comment says so. After 7 days, or without the transcript, a fresh session starts as usual. For reviewer and epic-check sessions, a later release starts them afresh.
+Answer in a comment and set `dispatch:ready`, or do both [in `issuewright watch`](#answering-in-watch). The next claim resumes that conversation instead of starting a fresh one: in its old slot if that one is free and healthy, otherwise in another one with the transcript copied. It starts on the branch it pushed, with a message to read the answer and carry on ([`src/answered_prompt.md`](src/answered_prompt.md)). The claim comment says so. After 7 days, or without the transcript, a fresh session starts as usual. For reviewer and epic-check sessions, a later release starts them afresh.
 
 ### Sessions that wait in the terminal
 

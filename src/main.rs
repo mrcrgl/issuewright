@@ -1,6 +1,7 @@
 //! issuewright: polls GitHub for issues labeled `dispatch:ready` and starts one
 //! fresh Claude Code session per issue in a warm worktree slot.
 
+mod answer;
 mod app;
 mod body;
 mod config;
@@ -12,6 +13,7 @@ mod graph;
 mod health;
 mod hook;
 mod model;
+mod question;
 mod scheduler;
 mod session;
 mod setup_app;
@@ -81,7 +83,7 @@ enum Cmd {
         no_tokens: bool,
     },
     /// A live screen of the work and its slots, and of which issue holds which
-    /// others back. Reads issuewright's state; changes nothing.
+    /// others back. Reads issuewright's state; changes only what you answer.
     Watch,
     /// Print the settings and environment a session in this repo's slot gets.
     ShowSession {

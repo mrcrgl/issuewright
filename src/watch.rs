@@ -9,8 +9,10 @@
 //! daemon's log and the slots' transcripts (see [`crate::stats`]).
 //!
 //! It reads only what the daemon writes (`status.json`, the slot locks, the
-//! log), the transcripts, and asks tmux which windows are alive, so it calls
-//! no GitHub API and changes nothing.
+//! log), the transcripts, and asks tmux which windows are alive. It calls
+//! GitHub only for the overlay that `Enter` opens on an issue at
+//! `dispatch:needs-input`, to show its question and send your answer (see
+//! [`crate::answer`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -26,6 +28,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Bar, BarChart, BarGroup, Block, Paragraph, Row, Table, Wrap};
 
+use crate::answer::{Outcome, Overlay};
 use crate::config::Config;
 use crate::graph::{self, End, Stall};
 use crate::model::*;
@@ -188,6 +191,14 @@ impl View {
         s
     }
 
+    /// Whether `r` waits for an answer on GitHub.
+    fn needs_input(&self, r: &IssueRef) -> bool {
+        self.status
+            .graph
+            .iter()
+            .any(|n| n.issue.key() == r.key() && n.state == IssueState::Open && n.has(NEEDS_INPUT))
+    }
+
     fn names(&self, rs: &[IssueRef], to: &IssueRef) -> String {
         rs.iter()
             .map(|r| self.rel(r, to))
@@ -314,6 +325,8 @@ struct App {
     /// Visible lines of each pane at the last draw.
     height: [u16; PANES.len()],
     message: Option<(String, Instant)>,
+    /// The question being read, over the live panes.
+    overlay: Option<Overlay>,
 }
 
 impl App {
@@ -333,6 +346,28 @@ impl App {
         }
     }
 
+    /// Acts on what the overlay came to.
+    fn settle(&mut self, view: &View, outcome: Outcome) {
+        let Some(o) = &self.overlay else { return };
+        let name = view.name(&o.issue);
+        match outcome {
+            Outcome::Stay => return,
+            Outcome::Close => {}
+            Outcome::Answered(letter) => self.say(format!(
+                "answered {name} with {letter} and released it; the list follows at issuewright's next poll"
+            )),
+        }
+        self.overlay = None;
+    }
+
+    fn open_on_github(&mut self, r: &IssueRef) {
+        let url = format!("https://github.com/{}/issues/{}", r.repo, r.number);
+        match open_url(&url) {
+            Ok(()) => self.say(format!("opened {url}")),
+            Err(e) => self.say(format!("{e:#}: {url}")),
+        }
+    }
+
     fn say(&mut self, m: impl Into<String>) {
         self.message = Some((m.into(), Instant::now()));
     }
@@ -344,6 +379,9 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::default();
     let mut stats = StatsTab::default();
     loop {
+        if let Some(outcome) = app.overlay.as_mut().map(Overlay::poll) {
+            app.settle(&view, outcome);
+        }
         let work = work_items(cfg, &view);
         let asks = asks(cfg, &view);
         let panes = [
@@ -361,6 +399,22 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
             && let Event::Key(k) = event::read()?
         {
             if k.kind != KeyEventKind::Press {
+                continue;
+            }
+            if let Some(o) = &mut app.overlay {
+                match k.code {
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return Ok(());
+                    }
+                    KeyCode::Char('o') => {
+                        let issue = o.issue.clone();
+                        app.open_on_github(&issue);
+                    }
+                    _ => {
+                        let outcome = o.key(cfg, k);
+                        app.settle(&view, outcome);
+                    }
+                }
                 continue;
             }
             let p = app.focus;
@@ -405,6 +459,10 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                     match t {
                         None => {}
                         Some(t) => match t.window.or_else(|| view.window_of(&t.issue)) {
+                            None if view.needs_input(&t.issue) => {
+                                let title = title_of(&view, &t.issue);
+                                app.overlay = Some(Overlay::open(cfg, t.issue, title));
+                            }
                             None => app.say(format!("{} has no session", view.name(&t.issue))),
                             Some(w) => match tmux::switch_to(&w) {
                                 Ok(()) => app.say(format!(
@@ -424,14 +482,7 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                         .selected(&panes[p], p)
                         .and_then(|i| panes[p].targets[i].clone())
                     {
-                        let url = format!(
-                            "https://github.com/{}/issues/{}",
-                            t.issue.repo, t.issue.number
-                        );
-                        match open_url(&url) {
-                            Ok(()) => app.say(format!("opened {url}")),
-                            Err(e) => app.say(format!("{e:#}: {url}")),
-                        }
+                        app.open_on_github(&t.issue);
                     }
                 }
                 KeyCode::Char('r') => {
@@ -509,6 +560,10 @@ fn draw(
         events,
     );
     footer_line(f, footer, app);
+    if let Some(o) = &mut app.overlay {
+        let name = v.name(&o.issue);
+        o.draw(f, &name);
+    }
 }
 
 /// Draws one selectable pane, keeping its selected line in view.
@@ -585,7 +640,7 @@ fn fit(line: &Line<'static>, width: usize) -> Line<'static> {
     out
 }
 
-fn ago(t: Timestamp) -> String {
+pub(crate) fn ago(t: Timestamp) -> String {
     let s = (Timestamp::now() - t).as_secs().max(0);
     match s {
         0..60 => format!("{s}s"),
@@ -1141,7 +1196,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 issue: n.issue.clone(),
                 frees: frees(&n.issue),
                 since,
-                what: String::new(),
+                what: "Enter shows what it needs".into(),
                 window: None,
             });
         } else if n.has(REVIEW) && by_you(&n.issue) {
@@ -1669,7 +1724,7 @@ fn footer_line(f: &mut Frame, area: Rect, app: &App) {
             Line::styled(m.clone(), Style::new().yellow())
         }
         _ => Line::styled(
-            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session · o open on GitHub · r reload",
+            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session or answer · o open on GitHub · r reload",
             dim(),
         ),
     };

@@ -44,7 +44,7 @@ flowchart TD
     I5 --> H1
     I4 -- "no, any other PR" --> M["issuewright comments,<br/>dispatch:review"]
 
-    NI["dispatch:needs-input<br/>comment says why"] --> NI2(["You answer in the issue<br/>and set dispatch:ready"]) --> A
+    NI["dispatch:needs-input<br/>comment says why"] --> NI2(["You answer in the issue<br/>and set dispatch:ready,<br/>or pick an option in watch"]) --> A
 
     M --> N{"auto_merge on the repo<br/>and review app installed<br/>(or review_without_app)?"}
     N -- "no" --> O(["You review and merge the PR"])
