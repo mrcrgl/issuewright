@@ -232,7 +232,7 @@ fragment said on IssueComment { COMMENT }"#
       ... on Issue {
         title body state stateReason createdAt author { login }
         labels(first: 50) { nodes { name } }
-        comments(last: 1) { nodes { ...said } }
+        comments(last: 30) { totalCount nodes { ...said } }
         subIssuesSummary { total completed }
         subIssues(first: 50) { nodes { number title state repository { nameWithOwner } labels(first: 20) { nodes { name } } } }
         closedByPullRequestsReferences(first: 10, includeClosedPrs: false) { nodes { ...pr } }
@@ -240,7 +240,7 @@ fragment said on IssueComment { COMMENT }"#
       ... on PullRequest {
         title body createdAt author { login }
         labels(first: 50) { nodes { name } }
-        comments(last: 1) { nodes { ...said } }
+        comments(last: 30) { totalCount nodes { ...said } }
         ...pr
       }
     }
@@ -863,7 +863,10 @@ pub struct IssueDetails {
     pub author: String,
     pub created_at: Option<Timestamp>,
     pub labels: Vec<String>,
-    pub last_comment: Option<Comment>,
+    /// The latest comments, oldest first.
+    pub comments: Vec<Comment>,
+    /// All of them, also those not in `comments`.
+    pub comment_count: u64,
     /// The first 50, in the epic's order.
     pub sub_issues: Vec<SubIssue>,
     pub sub_total: u64,
@@ -876,6 +879,10 @@ pub struct IssueDetails {
 impl IssueDetails {
     pub fn has_label(&self, l: &str) -> bool {
         self.labels.iter().any(|x| x.eq_ignore_ascii_case(l))
+    }
+
+    pub fn last_comment(&self) -> Option<&Comment> {
+        self.comments.last()
     }
 }
 
@@ -964,6 +971,13 @@ pub fn parse_details(r: &IssueRef, v: &Value) -> Result<IssueDetails> {
             })
         })
         .collect();
+    let comments = nodes(v, "comments")
+        .iter()
+        .map(parse_comment)
+        .collect::<Result<Vec<_>>>()?;
+    let comment_count = v["comments"]["totalCount"]
+        .as_u64()
+        .unwrap_or(comments.len() as u64);
     Ok(IssueDetails {
         r: r.clone(),
         is_pr,
@@ -974,10 +988,8 @@ pub fn parse_details(r: &IssueRef, v: &Value) -> Result<IssueDetails> {
         author: str_at(v, &["author", "login"]).unwrap_or("ghost").into(),
         created_at: time_at(v, "createdAt")?,
         labels: label_names(v),
-        last_comment: nodes(v, "comments")
-            .pop()
-            .map(|c| parse_comment(&c))
-            .transpose()?,
+        comments,
+        comment_count,
         sub_issues,
         sub_total: v["subIssuesSummary"]["total"].as_u64().unwrap_or(0),
         sub_closed: v["subIssuesSummary"]["completed"].as_u64().unwrap_or(0),
@@ -1760,7 +1772,10 @@ mod tests {
             "__typename": "Issue", "title": "An epic", "body": "text", "state": "OPEN",
             "stateReason": null, "createdAt": "2026-12-01T10:00:00Z", "author": null,
             "labels": { "nodes": [{ "name": "dispatch:review" }] },
-            "comments": { "nodes": [{ "id": "c9", "body": "hi", "createdAt": "2026-12-02T10:00:00Z", "author": { "login": "bot" } }] },
+            "comments": { "totalCount": 40, "nodes": [
+                { "id": "c8", "body": "first", "createdAt": "2026-12-01T11:00:00Z", "author": { "login": "me" } },
+                { "id": "c9", "body": "hi", "createdAt": "2026-12-02T10:00:00Z", "author": { "login": "bot" } }
+            ] },
             "subIssuesSummary": { "total": 3, "completed": 1 },
             "subIssues": { "nodes": [{ "number": 4, "title": "part", "state": "CLOSED", "repository": { "nameWithOwner": "o/a" }, "labels": { "nodes": [] } }] },
             "closedByPullRequestsReferences": { "nodes": [
@@ -1775,7 +1790,8 @@ mod tests {
         let d = parse_details(&IssueRef::new("o/a", 1), &v).unwrap();
         assert!(d.open && !d.is_pr && d.has_label(REVIEW));
         assert_eq!(d.author, "ghost");
-        assert_eq!(d.last_comment.unwrap().id, "c9");
+        assert_eq!(d.last_comment().unwrap().id, "c9");
+        assert_eq!((d.comments.len(), d.comment_count), (2, 40));
         assert_eq!((d.sub_total, d.sub_closed, d.sub_issues.len()), (3, 1, 1));
         assert!(!d.sub_issues[0].open);
         // Only the PR into the default branch counts.

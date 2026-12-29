@@ -177,14 +177,14 @@ Keys:
 - a header: open or closed, its `dispatch:*`, `status:*` and `type:*` labels, its open PR (draft, CI green, red or running, review required or approved, conflicts), the progress of its sub-issues, and who opened it when;
 - **Why it waits:** what **Work** and **Needs you** know about it: its phase and slot, what it asks of you, the chain of blockers it is the end of and what that holds back, and the ends it waits on itself. For an epic, everything in it that waits on you;
 - the latest comment: at `dispatch:needs-input`, the question or what it needs;
-- its description, and for an epic its sub-issues.
+- its description, the earlier comments, oldest first (the latest 30 are loaded; `o` shows the rest on GitHub), and for an epic its sub-issues.
 
 Below are buttons for what moves it on, as far as they apply:
 
 | Button | What it does |
 |---|---|
 | `A`, `B`, `C` | Answer the question with this option (in [the usual form](#questions)): comment it, and swap `dispatch:needs-input` for `dispatch:ready`. If someone commented or released the issue since the overlay opened, nothing is sent. |
-| write a comment | At `dispatch:needs-input`: open a box to answer in your own words (below). |
+| write a comment | On any open issue or PR: open a box to comment, or to answer in your own words (below). At `dispatch:needs-input` it comes first, after the options. |
 | release | Label an open issue without a `dispatch:*` label `dispatch:ready`, in a repository issuewright watches. At `dispatch:needs-input` without a question in the form, swap it for `dispatch:ready`, once you answered on GitHub. |
 | review again | At `dispatch:needs-input` with an open PR, such as after a failed merge: swap it for `dispatch:review`. |
 | unpark | Remove `status:blocked`. |
@@ -201,7 +201,7 @@ The actions are numbered `1`–`9`.
 |---|---|
 | comment | Only comments. The labels stay as they are. |
 | comment + block | Comments, then adds `status:blocked`, so issuewright leaves the issue alone until you unpark it. Not shown when the issue is already blocked. |
-| comment + release | Comments, then swaps `dispatch:needs-input` for `dispatch:ready`, so the session starts again with your comment as the answer. As with an option, nothing is sent if someone commented since the overlay opened. Issues only, not PRs. |
+| comment + release | At `dispatch:needs-input`: comments, then swaps it for `dispatch:ready`, so the session starts again with your comment as the answer. As with an option, nothing is sent if someone commented since the overlay opened. On an issue without a `dispatch:*` label, in a repository issuewright watches: comments, then labels it `dispatch:ready`. Issues only, not PRs, and not epics. |
 
 Pick one with its digit or `←`/`→`, and send it with `Enter`. `Shift-Tab` goes back to the text. An empty comment isn't sent. While the box is open, every key goes into it, including `o` and `q`.
 
