@@ -142,25 +142,3 @@ pub fn send_line(window: &str, text: &str) -> Result<()> {
     }
     Ok(())
 }
-
-/// Shows `window` in the tmux client this process runs in. Fails outside
-/// tmux.
-pub fn switch_to(window: &str) -> Result<()> {
-    if std::env::var_os("TMUX").is_none() {
-        bail!("not inside tmux");
-    }
-    let out = tmux(&["display-message", "-p", "-t", window, "#{session_name}"])?;
-    if !out.status.success() {
-        bail!("window {window} is gone");
-    }
-    let session = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    tmux(&["select-window", "-t", window])?;
-    let out = tmux(&["switch-client", "-t", &format!("={session}")])?;
-    if !out.status.success() {
-        bail!(
-            "tmux switch-client: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(())
-}

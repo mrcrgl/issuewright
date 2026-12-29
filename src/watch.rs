@@ -10,9 +10,8 @@
 //!
 //! It reads only what the daemon writes (`status.json`, the slot locks, the
 //! log), the transcripts, and asks tmux which windows are alive. It calls
-//! GitHub only for the overlay that `Enter` opens on an issue at
-//! `dispatch:needs-input`, to show its question and send your answer (see
-//! [`crate::answer`]).
+//! GitHub only for the overlay that `Enter` opens on an issue: to show it,
+//! and to do what you pick there (see [`crate::overlay`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -28,10 +27,10 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Bar, BarChart, BarGroup, Block, Paragraph, Row, Table, Wrap};
 
-use crate::answer::{Outcome, Overlay};
 use crate::config::Config;
 use crate::graph::{self, End, Stall};
 use crate::model::*;
+use crate::overlay::{self, Outcome, Overlay};
 use crate::scheduler::Verdict;
 use crate::slot_health::{self, UnhealthySlot};
 use crate::state::{Kind, SlotLock, State, Status, Waiting};
@@ -130,17 +129,6 @@ impl View {
         }
     }
 
-    /// The window of a session working on `r`: its own, else its review's.
-    fn window_of(&self, r: &IssueRef) -> Option<String> {
-        let mut ls: Vec<&SlotLock> = self
-            .locks
-            .iter()
-            .filter(|l| l.issue.key() == r.key())
-            .collect();
-        ls.sort_by_key(|l| l.kind != Kind::Implement);
-        ls.into_iter().find_map(|l| l.tmux_window.clone())
-    }
-
     /// The newest log line about `r` that `want` accepts, with its time.
     fn last_event_of(&self, r: &IssueRef, want: impl Fn(stats::Kind) -> bool) -> Option<Timestamp> {
         let key = format!(
@@ -189,14 +177,6 @@ impl View {
             s = s.replace(&self.prefix, "");
         }
         s
-    }
-
-    /// Whether `r` waits for an answer on GitHub.
-    fn needs_input(&self, r: &IssueRef) -> bool {
-        self.status
-            .graph
-            .iter()
-            .any(|n| n.issue.key() == r.key() && n.state == IssueState::Open && n.has(NEEDS_INPUT))
     }
 
     fn names(&self, rs: &[IssueRef], to: &IssueRef) -> String {
@@ -270,11 +250,10 @@ pub fn run(cfg: &Config) -> Result<()> {
     res
 }
 
-/// Something a line points at: an issue, and the window of its session.
+/// Something a line points at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
     issue: IssueRef,
-    window: Option<String>,
 }
 
 /// A pane's lines, and what each one points at.
@@ -325,8 +304,9 @@ struct App {
     /// Visible lines of each pane at the last draw.
     height: [u16; PANES.len()],
     message: Option<(String, Instant)>,
-    /// The question being read, over the live panes.
-    overlay: Option<Overlay>,
+    /// The issues being looked at, over the live panes: the last one on
+    /// top, the one below it shown again when it closes.
+    overlays: Vec<Overlay>,
 }
 
 impl App {
@@ -346,18 +326,29 @@ impl App {
         }
     }
 
-    /// Acts on what the overlay came to.
-    fn settle(&mut self, view: &View, outcome: Outcome) {
-        let Some(o) = &self.overlay else { return };
-        let name = view.name(&o.issue);
+    /// Shows `r` over the panes and any overlay open already.
+    fn show(&mut self, cfg: &Config, v: &View, work: &[Item], asks: &[Ask], r: IssueRef) {
+        let ctx = context(cfg, v, work, asks, &r);
+        let title = title_of(v, &r);
+        self.overlays.push(Overlay::open(cfg, r, title, ctx));
+    }
+
+    /// Acts on what the top overlay came to.
+    fn settle(&mut self, cfg: &Config, v: &View, work: &[Item], asks: &[Ask], outcome: Outcome) {
         match outcome {
-            Outcome::Stay => return,
-            Outcome::Close => {}
-            Outcome::Answered(letter) => self.say(format!(
-                "answered {name} with {letter} and released it; the list follows at issuewright's next poll"
-            )),
+            Outcome::Stay => {}
+            Outcome::Close => {
+                self.overlays.pop();
+            }
+            Outcome::Open(r) => self.show(cfg, v, work, asks, r),
+            Outcome::Done(said) => {
+                // What it did may change every overlay below it, too.
+                self.overlays.clear();
+                self.say(format!(
+                    "{said}; the lists follow at issuewright's next poll"
+                ));
+            }
         }
-        self.overlay = None;
     }
 
     fn open_on_github(&mut self, r: &IssueRef) {
@@ -379,11 +370,11 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::default();
     let mut stats = StatsTab::default();
     loop {
-        if let Some(outcome) = app.overlay.as_mut().map(Overlay::poll) {
-            app.settle(&view, outcome);
-        }
         let work = work_items(cfg, &view);
         let asks = asks(cfg, &view);
+        if let Some(outcome) = app.overlays.last_mut().map(Overlay::poll) {
+            app.settle(cfg, &view, &work, &asks, outcome);
+        }
         let panes = [
             work_rows(cfg, &view, &work),
             needs_you_rows(&view, &asks),
@@ -401,7 +392,7 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
             if k.kind != KeyEventKind::Press {
                 continue;
             }
-            if let Some(o) = &mut app.overlay {
+            if let Some(o) = app.overlays.last_mut() {
                 match k.code {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(());
@@ -412,7 +403,7 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                     }
                     _ => {
                         let outcome = o.key(cfg, k);
-                        app.settle(&view, outcome);
+                        app.settle(cfg, &view, &work, &asks, outcome);
                     }
                 }
                 continue;
@@ -453,28 +444,11 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                 KeyCode::Home | KeyCode::Char('g') => app.select(&panes[p], p, -10_000),
                 KeyCode::End | KeyCode::Char('G') => app.select(&panes[p], p, 10_000),
                 KeyCode::Enter => {
-                    let t = app
+                    if let Some(t) = app
                         .selected(&panes[p], p)
-                        .and_then(|i| panes[p].targets[i].clone());
-                    match t {
-                        None => {}
-                        Some(t) => match t.window.or_else(|| view.window_of(&t.issue)) {
-                            None if view.needs_input(&t.issue) => {
-                                let title = title_of(&view, &t.issue);
-                                app.overlay = Some(Overlay::open(cfg, t.issue, title));
-                            }
-                            None => app.say(format!("{} has no session", view.name(&t.issue))),
-                            Some(w) => match tmux::switch_to(&w) {
-                                Ok(()) => app.say(format!(
-                                    "switched to {}; come back with prefix + L",
-                                    view.name(&t.issue)
-                                )),
-                                Err(e) => app.say(format!(
-                                    "{e:#}: attach with `tmux attach -t {}`",
-                                    cfg.tmux_session
-                                )),
-                            },
-                        },
+                        .and_then(|i| panes[p].targets[i].clone())
+                    {
+                        app.show(cfg, &view, &work, &asks, t.issue);
                     }
                 }
                 KeyCode::Char('o') => {
@@ -560,7 +534,7 @@ fn draw(
         events,
     );
     footer_line(f, footer, app);
-    if let Some(o) = &mut app.overlay {
+    if let Some(o) = app.overlays.last_mut() {
         let name = v.name(&o.issue);
         o.draw(f, &name);
     }
@@ -884,7 +858,6 @@ struct Item {
     /// session is still open beside the next one.
     slots: Vec<usize>,
     since: Option<Timestamp>,
-    window: Option<String>,
     /// What a rollout still lacks, shown before the title.
     note: Option<String>,
     title: String,
@@ -972,7 +945,6 @@ fn work_items(cfg: &Config, v: &View) -> Vec<Item> {
             phase,
             slots: ls.iter().map(|l| l.slot).collect(),
             since,
-            window: l.tmux_window.clone(),
             note: None,
             title: title_of(v, &l.issue),
         });
@@ -982,7 +954,6 @@ fn work_items(cfg: &Config, v: &View) -> Vec<Item> {
         phase,
         slots: vec![],
         since,
-        window: None,
         note: None,
         title: title_of(v, issue),
     };
@@ -1086,7 +1057,6 @@ fn work_rows(cfg: &Config, v: &View, work: &[Item]) -> Rows {
         ]);
         let target = Target {
             issue: i.issue.clone(),
-            window: i.window.clone(),
         };
         (line, Some(target))
     };
@@ -1182,7 +1152,6 @@ struct Ask {
     frees: usize,
     since: Option<Timestamp>,
     what: String,
-    window: Option<String>,
 }
 
 /// Everything waiting on you, most work freed first, then the oldest: a
@@ -1205,7 +1174,6 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 frees: frees(&l.issue),
                 since: Some(w.since),
                 what: reply_hint(w, v.question_timeout),
-                window: l.tmux_window.clone(),
             });
         }
     }
@@ -1231,8 +1199,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 issue: n.issue.clone(),
                 frees: frees(&n.issue),
                 since,
-                what: "Enter shows what it needs".into(),
-                window: None,
+                what: "it waits for your answer".into(),
             });
         } else if n.has(REVIEW) && by_you(&n.issue) {
             out.push(Ask {
@@ -1242,7 +1209,6 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 frees: frees(&n.issue),
                 since: since(),
                 what: "CI is green: review and merge its PR".into(),
-                window: None,
             });
         }
     }
@@ -1286,7 +1252,6 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
             frees: s.held,
             since: None,
             what,
-            window: None,
         });
     }
     // An epic that stands still only because of something listed anyway
@@ -1314,7 +1279,6 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 frees: frees(&e.issue),
                 since: None,
                 what: "all its sub-issues are closed: check the epic and close it".into(),
-                window: None,
             });
         }
     }
@@ -1340,7 +1304,7 @@ fn reply_hint(w: &Waiting, timeout: u64) -> String {
     } else {
         String::new()
     };
-    format!("the session asks you, Enter goes to it{until}")
+    format!("the session asks you in its window{until}")
 }
 
 /// Whether `r` is the epic `e`, or below it in the tree of sub-issues.
@@ -1363,11 +1327,105 @@ fn within(v: &View, r: &IssueRef, e: &IssueRef) -> bool {
     false
 }
 
+/// `style` without its background, for text on the overlay's.
+fn fg_only(style: Style) -> Style {
+    match style.bg {
+        Some(bg) => Style::new().fg(bg).add_modifier(style.add_modifier),
+        None => style,
+    }
+}
+
+/// What the overlay on `r` shows beside what GitHub says: what it does, why
+/// it waits, and the issues to look at instead: the ends it waits on that
+/// need you, or for an epic what in it waits on you.
+fn context(cfg: &Config, v: &View, work: &[Item], asks: &[Ask], r: &IssueRef) -> overlay::Context {
+    let mut why: Vec<(Style, String)> = Vec::new();
+    let mut related: Vec<(IssueRef, String)> = Vec::new();
+    let mut relate = |to: &IssueRef, what: String| {
+        if to.key() != r.key() && !related.iter().any(|(x, _)| x.key() == to.key()) {
+            related.push((to.clone(), what));
+        }
+    };
+    let end_style = |e: &End| {
+        if e.flows() {
+            Style::new().blue()
+        } else {
+            Style::new().red()
+        }
+    };
+    if let Some(i) = work.iter().find(|i| i.issue.key() == r.key()) {
+        let (icon, name, style) = i.phase.look();
+        let slots: Vec<String> = i.slots.iter().map(usize::to_string).collect();
+        let slots = match slots.len() {
+            0 => String::new(),
+            1 => format!(" in slot {}", slots[0]),
+            _ => format!(" in slots {}", slots.join("+")),
+        };
+        let since = i
+            .since
+            .map(|t| format!(" for {}", ago(t)))
+            .unwrap_or_default();
+        let note = i
+            .note
+            .as_ref()
+            .map(|n| format!(": {n}"))
+            .unwrap_or_default();
+        why.push((fg_only(style), format!("{icon} {name}{slots}{since}{note}")));
+    }
+    for a in asks.iter().filter(|a| a.issue.key() == r.key()) {
+        why.push((fg_only(a.style), format!("{}: {}", a.tag, a.what)));
+    }
+    for s in v.stalls.iter().filter(|s| s.at.key() == r.key()) {
+        let held: Vec<IssueRef> = s.tree.iter().map(|l| l.issue.clone()).collect();
+        let more = held.len().saturating_sub(8);
+        let mut names = v.names(&held[..held.len().min(8)], r);
+        if more > 0 {
+            names.push_str(&format!(" and {more} more"));
+        }
+        why.push((
+            end_style(&s.end),
+            format!("{}; holds back {}: {names}", s.end.describe(), s.held),
+        ));
+    }
+    for s in v
+        .stalls
+        .iter()
+        .filter(|s| s.at.key() != r.key() && s.tree.iter().any(|l| l.issue.key() == r.key()))
+    {
+        why.push((
+            end_style(&s.end),
+            format!("waits on {}: {}", v.rel(&s.at, r), s.end.describe()),
+        ));
+        if !s.end.flows() {
+            relate(&s.at, format!("{}: {}", v.name(&s.at), s.end.describe()));
+        }
+    }
+    if v.status.epics.iter().any(|e| e.issue.key() == r.key()) {
+        for a in asks
+            .iter()
+            .filter(|a| a.issue.key() != r.key() && within(v, &a.issue, r))
+        {
+            why.push((
+                fg_only(a.style),
+                format!("{} {}: {}", a.tag, v.rel(&a.issue, r), a.what),
+            ));
+            relate(
+                &a.issue,
+                format!("{} {}: {}", a.tag, v.name(&a.issue), title_of(v, &a.issue)),
+            );
+        }
+    }
+    let repo = cfg.repo(&r.repo);
+    overlay::Context {
+        why,
+        related,
+        watched: repo.is_some(),
+        merge: repo.filter(|c| !c.auto_merge).map(|c| c.merge_method),
+    }
+}
+
 fn target(r: &IssueRef) -> Option<Target> {
-    Some(Target {
-        issue: r.clone(),
-        window: None,
-    })
+    Some(Target { issue: r.clone() })
 }
 
 /// `width` characters, filled by the share of sub-issues done.
@@ -1494,7 +1552,6 @@ fn needs_you_rows(v: &View, asks: &[Ask]) -> Rows {
             Line::from(spans),
             Some(Target {
                 issue: a.issue.clone(),
-                window: a.window.clone(),
             }),
         );
     }
@@ -1760,7 +1817,7 @@ fn footer_line(f: &mut Frame, area: Rect, app: &App) {
             Line::styled(m.clone(), Style::new().yellow())
         }
         _ => Line::styled(
-            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session or answer · o open on GitHub · r reload",
+            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter details and actions · o open on GitHub · r reload",
             dim(),
         ),
     };
@@ -2117,6 +2174,72 @@ hint: a continuation line
         assert!(t[1].contains("3/12 sub-issues done"), "{t:?}");
         assert!(t[1].contains("1 in flight · 1 ready"), "{t:?}");
         assert!(!is_red(&rows.lines[1]));
+    }
+
+    #[test]
+    fn the_overlay_says_why_an_issue_waits_and_points_at_the_blocker() {
+        let cfg = config("");
+        let v = view(Status {
+            graph: vec![
+                node(1, STATUS_BLOCKED, None, &[]),
+                node(30, READY, None, &[1]),
+            ],
+            ..Status::default()
+        });
+        let asks = asks(&cfg, &v);
+        let work = work_items(&cfg, &v);
+
+        let waiting = context(&cfg, &v, &work, &asks, &IssueRef::new("o/a", 30));
+        let why: Vec<&str> = waiting.why.iter().map(|(_, l)| l.as_str()).collect();
+        assert!(
+            why.iter()
+                .any(|l| l.starts_with("waits on #1: status:blocked")),
+            "{why:?}"
+        );
+        assert_eq!(waiting.related.len(), 1);
+        assert_eq!(waiting.related[0].0.number, 1);
+        assert!(waiting.watched);
+        // The repository has auto_merge: issuewright merges, not you.
+        assert_eq!(waiting.merge, None);
+
+        let blocker = context(&cfg, &v, &work, &asks, &IssueRef::new("o/a", 1));
+        let why: Vec<&str> = blocker.why.iter().map(|(_, l)| l.as_str()).collect();
+        assert!(
+            why.iter().any(|l| l.starts_with("unblock: status:blocked")),
+            "{why:?}"
+        );
+        assert!(
+            why.iter().any(|l| l.contains("holds back 1: #30")),
+            "{why:?}"
+        );
+        assert!(blocker.related.is_empty());
+    }
+
+    #[test]
+    fn the_overlay_on_an_epic_points_at_what_in_it_waits_on_you() {
+        let cfg = config("");
+        let v = view(Status {
+            graph: vec![
+                node(21, NEEDS_INPUT, Some(2), &[]),
+                node(22, READY, Some(2), &[]),
+            ],
+            epics: vec![epic(2, 0, 2, false)],
+            ..Status::default()
+        });
+        let asks = asks(&cfg, &v);
+        let ctx = context(&cfg, &v, &[], &asks, &IssueRef::new("o/a", 2));
+        let why: Vec<&str> = ctx.why.iter().map(|(_, l)| l.as_str()).collect();
+        assert!(
+            why.contains(&"answer #21: it waits for your answer"),
+            "{why:?}"
+        );
+        assert_eq!(ctx.related.len(), 1);
+        assert_eq!(ctx.related[0].0.number, 21);
+        assert!(
+            ctx.related[0].1.starts_with("answer a#21: t21"),
+            "{:?}",
+            ctx.related
+        );
     }
 
     #[test]
