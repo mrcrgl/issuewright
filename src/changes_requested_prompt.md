@@ -9,7 +9,4 @@ You are in `{dir}` on branch `{branch}`, at the head you pushed.{moved_note}
 
 If a finding is wrong, explain why in that comment instead of changing the code; the next reviewer decides.
 
-If a finding needs a decision the issue doesn't make (scope, a trade-off, anything against production), don't guess. Fix what you can, push it, and comment the open decision on the issue. Then, this session runs in {mode} mode:
-
-- interactive: ask the user here, and wait for the answer. If nobody answers in time, issuewright tells you to move the question to GitHub.
-- unattended: set `dispatch:needs-input` (removing `dispatch:running`), and stop.
+If a finding needs a decision the issue doesn't make, decide it yourself when it can be undone, and give the reason in that comment. If it can't be undone, or needs production, fix what you can and push it, comment what you did, and write the question as a comment on the issue, in the form your system prompt gives. Then set `dispatch:needs-input` (removing `dispatch:running`), and stop. issuewright resumes you once it is answered.

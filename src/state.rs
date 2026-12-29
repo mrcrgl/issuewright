@@ -101,7 +101,7 @@ pub struct CiWatch {
     /// it doesn't resume it for the same one again.
     #[serde(default)]
     pub handled: BTreeMap<String, CiHandled>,
-    /// Issues whose session moved its unanswered question to GitHub; the
+    /// Issues whose session handed them to you, with a question; the
     /// next claim resumes that conversation.
     #[serde(default)]
     pub asked: BTreeMap<String, Asked>,

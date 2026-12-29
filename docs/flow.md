@@ -13,15 +13,14 @@ flowchart TD
     B -- "yes, slot free" --> C["issuewright claims it<br/>dispatch:running<br/>resets a slot, opens a tmux window"]
     C --> D["Session reads issue, epic, blockers"]
     D --> E{"Is the issue<br/>really an epic?"}
-    E -- "yes" --> E1["Proposes type:epic and sub-issue links,<br/>links them once you confirm"] --> NI
+    E -- "yes" --> E1["Sets type:epic, links the sub-issues,<br/>asks you to release them"] --> NI
     E -- "no" --> SP{"Too big<br/>for one PR?"}
-    SP -- "yes" --> SP1{"You confirm<br/>the proposed split?"}
-    SP1 -- "no" --> NI
-    SP1 -- "yes" --> SP2["Creates the parts as sub-issues<br/>same labels + dispatch:ready<br/>removes dispatch:running"]
+    SP -- "yes" --> SP2["Splits it, comments why:<br/>creates the parts as sub-issues<br/>same labels + dispatch:ready<br/>removes dispatch:running"]
     SP2 --> SP3["issuewright closes the session at once;<br/>the issue is now an epic"]
     SP3 --> A2(["Each part runs this flow<br/>from dispatch:ready"])
-    SP -- "no" --> F{"Undeclared dependency,<br/>production step or<br/>open decision?"}
-    F -- "yes" --> NI
+    SP -- "no" --> F{"Undeclared dependency,<br/>production step, or open decision<br/>that can't be undone?"}
+    F -- "dependency" --> F1["Records its issue as a blocker,<br/>creating it if there is none<br/>dispatch:ready"] --> B
+    F -- "step or decision" --> NI
     F -- "no" --> G["Implements, builds and tests what changed"]
     G --> H["git push (plain, upstream preset)<br/>PR with Closes #N"]
     H --> H1["Comments the PR link<br/>dispatch:ci"]
@@ -81,7 +80,7 @@ flowchart TD
     subgraph EPC ["Epic check (check_epics)"]
         EC --> EC1{"All acceptance<br/>criteria met?"}
         EC1 -- "yes" --> EC2(["Ticks them, comments evidence,<br/>closes the epic"])
-        EC1 -- "no" --> EC3{"You confirm<br/>follow-up issues?"}
+        EC1 -- "no" --> EC3{"Follow-ups without a decision<br/>that can't be undone?"}
         EC3 -- "yes" --> EC4(["Creates them as dispatch:ready<br/>sub-issues; they run this flow"])
         EC3 -- "no" --> EC5(["dispatch:needs-input<br/>open criteria on the epic"])
     end

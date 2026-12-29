@@ -8,7 +8,4 @@ You are in `{dir}` on branch `{branch}`, at the head you pushed.{moved_note}
 4. Push with `git push --force-with-lease`, as a command of its own. The rebase rewrote the branch, so a plain push is refused.
 5. Comment on the issue what conflicted and how you resolved it. Then hand the PR back to CI: `gh issue edit {number} --repo {repo} --add-label dispatch:ci --remove-label dispatch:running`, and stop. Once CI is green, the rebased PR gets a review.
 
-If the two sides contradict each other and resolving them needs a decision the issue doesn't make (for example, `{default_branch}` changed or removed what this PR builds on), don't guess: abort the rebase with `session abort` and comment the conflict and the decision it needs on the issue. Then, this session runs in {mode} mode:
-
-- interactive: ask the user here, and wait for the answer. If nobody answers in time, issuewright tells you to move the question to GitHub.
-- unattended: set `dispatch:needs-input` (removing `dispatch:running`), and stop.
+If the two sides contradict each other and resolving them needs a decision the issue doesn't make (for example, `{default_branch}` changed or removed what this PR builds on), decide it yourself when it can be undone, and give the reason in your comment. If it can't be undone, abort the rebase with `session abort` and write the question as a comment on the issue, in the form your system prompt gives. Then set `dispatch:needs-input` (removing `dispatch:running`), and stop. issuewright resumes you once it is answered.

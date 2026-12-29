@@ -16,8 +16,8 @@ An issuewright session:
 - **runs in a sandbox.** It can't reach production, internal hosts or ssh. It can't read `~/.ssh`, `~/.kube`, cloud credentials or other secrets. Its network reaches only GitHub, the package registries and the domains configured for that repository.
 - **can't merge.** Only issuewright merges, after its own reviewer approves. Where `auto_merge` is off, a person merges.
 - **opens exactly one PR,** which closes exactly one issue.
-- **asks instead of guessing.** A decision the issue leaves open, a dependency that has no issue yet, or a step that needs production all send the issue back with `dispatch:needs-input` and a comment.
-- **waits for blockers it finds.** A dependency the issue doesn't declare but that is an open issue already: the session pushes its work, records that issue as a blocker, comments why and sets `dispatch:ready` again. issuewright resumes it on the same branch once the blocker is done; nothing to do for you, unless the blocker is one you keep for yourself.
+- **asks only about what can't be undone.** A public API, core service, data model or deletion the issue leaves open, or a step that needs production, sends the issue back with `dispatch:needs-input` and a comment. Whatever can be undone (a split, the order, internal structure) it decides itself and says why on the issue.
+- **waits for blockers it finds.** A dependency the issue doesn't declare but that is an open issue already: the session pushes its work, records that issue as a blocker, comments why and sets `dispatch:ready` again. If the work has no issue yet, such as a capability a core service lacks, the session creates it first; when it needs a decision from you, that new issue carries the `dispatch:needs-input`. issuewright resumes it on the same branch once the blocker is done; nothing to do for you, unless the blocker is one you keep for yourself.
 
 | Delegate to issuewright | Keep for yourself |
 |---|---|
@@ -62,8 +62,8 @@ None.
 ```
 
 Rules:
-- **One PR's worth.** A session that finds an issue too big proposes a split and waits for your confirmation, which costs a round trip. Split it up front: about one reviewer sitting, one coherent change.
-- **Decide before releasing.** Every open question in the issue becomes a `dispatch:needs-input`. If you can't decide yet, don't release it.
+- **One PR's worth.** A session that finds an issue too big splits it itself, without asking, knowing only what GitHub shows. Split it up front if the cut matters to you: about one reviewer sitting, one coherent change.
+- **Decide before releasing.** An open question about a public API, a core service, the data model or deleting something becomes a `dispatch:needs-input`; any other the session decides itself. If you can't decide yet, or care about the outcome, don't release it before it is settled.
 - **Checkable criteria.** "Works well" can't be reviewed. "`GET /v1/x?page_token=…` returns at most 50 entries, test `paging_stops_at_limit`" can. The reviewer session checks the PR against these criteria and nothing else.
 - **No production steps for the session.** Write them for yourself (see §1).
 - **Public repositories:** don't name private repositories, internal hostnames, IP addresses or customers. GitHub keeps every edit, so a mistake can't be taken back.
@@ -92,7 +92,7 @@ A blocker you keep for yourself (no `dispatch:*` label) is started by no one. Cl
 - Sub-issues count only when linked as **GitHub sub-issues**, not when the epic merely lists them. Link them in order with `gh api -X POST repos/<o>/<r>/issues/<epic>/sub_issues -F sub_issue_id=<id>` or in the GitHub UI. The Tickets MCP can't link them; if you only have that, say in the epic which issues are its parts, and ask the user to link them.
 - The order of the sub-issues is the order they are worked in.
 - A sub-issue never names its own epic as a blocker.
-- Write the epic's acceptance criteria as checkboxes. Once all its sub-issues are closed, an epic-check session ticks off what was met, closes the epic, or proposes follow-ups.
+- Write the epic's acceptance criteria as checkboxes. Once all its sub-issues are closed, an epic-check session ticks off what was met, closes the epic, or creates follow-ups.
 - A criterion that can only be checked live is yours to check (see §1). The epic check can't, and will add a blocker or hand it back to you.
 
 ## 4. Labels
@@ -116,7 +116,7 @@ A blocker you keep for yourself (no `dispatch:*` label) is started by no one. Cl
 
 | You see | Do |
 |---|---|
-| `dispatch:needs-input` with a question | Answer it in a comment, then swap to `dispatch:ready`. The next session resumes that conversation and reads your answer |
+| `dispatch:needs-input` with a question | Answer it in a comment (the letter of an option is enough; A is the recommended one), then swap to `dispatch:ready`. The next session resumes that conversation and reads your answer |
 | `dispatch:needs-input` after a failed or missing review | Swap to `dispatch:review` for a fresh review of the open PR |
 | `dispatch:needs-input` because of a tooling failure (sandbox, token, CI infrastructure), now fixed | Comment that it was fixed, and swap back to the label it had before |
 | `dispatch:needs-input` with "Production steps" | Run them yourself, comment the result, and swap to `dispatch:ready` if code work is left; otherwise close the issue |

@@ -21,6 +21,9 @@ pub const CI_FAILED_PROMPT: &str = include_str!("ci_failed_prompt.md");
 pub const REBASE_PROMPT: &str = include_str!("rebase_prompt.md");
 pub const CHANGES_REQUESTED_PROMPT: &str = include_str!("changes_requested_prompt.md");
 pub const ANSWERED_PROMPT: &str = include_str!("answered_prompt.md");
+/// When a session asks you and the form of its question, for the system prompt
+/// of every session. `watch` and people rely on that form.
+pub const QUESTIONS: &str = include_str!("questions.md");
 
 /// How a session's conversation starts.
 pub enum Start<'a> {
@@ -204,7 +207,6 @@ pub fn move_transcript(id: &str, from: &Path, to: &Path) -> Result<bool> {
 /// Variables of the message that resumes a session after CI failed.
 pub struct CiFailedVars<'a> {
     pub repo: &'a str,
-    pub mode: Mode,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
@@ -226,7 +228,6 @@ pub fn render_ci_failed_prompt(v: &CiFailedVars) -> String {
             .join("\n")
     };
     CI_FAILED_PROMPT
-        .replace("{mode}", &v.mode.to_string())
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{pr_number}", &v.pr.number.to_string())
@@ -242,7 +243,6 @@ pub fn render_ci_failed_prompt(v: &CiFailedVars) -> String {
 /// which conflicts with the default branch.
 pub struct RebaseVars<'a> {
     pub repo: &'a str,
-    pub mode: Mode,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
@@ -265,7 +265,6 @@ pub fn render_rebase_prompt(v: &RebaseVars) -> String {
     };
     REBASE_PROMPT
         .replace("{situation}", situation)
-        .replace("{mode}", &v.mode.to_string())
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{pr}", &v.pr.to_string())
@@ -280,7 +279,6 @@ pub fn render_rebase_prompt(v: &RebaseVars) -> String {
 /// requested changes.
 pub struct ChangesRequestedVars<'a> {
     pub repo: &'a str,
-    pub mode: Mode,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
@@ -294,7 +292,6 @@ pub struct ChangesRequestedVars<'a> {
 
 pub fn render_changes_requested_prompt(v: &ChangesRequestedVars) -> String {
     CHANGES_REQUESTED_PROMPT
-        .replace("{mode}", &v.mode.to_string())
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{pr_number}", &v.pr.number.to_string())
@@ -861,6 +858,29 @@ mod tests {
         issuewright: "/bin/issuewright",
     };
 
+    /// Whatever the mode, a question goes to GitHub, not to the terminal.
+    fn asks_on_github(prompt: &str) {
+        assert!(prompt.contains("dispatch:needs-input"), "{prompt}");
+        assert!(prompt.contains("system prompt gives"), "{prompt}");
+        assert!(!prompt.contains("ask the user here"), "{prompt}");
+    }
+
+    #[test]
+    fn question_form_is_short_and_starts_with_the_recommendation() {
+        let form = QUESTIONS
+            .split_once("**Question:**")
+            .unwrap()
+            .1
+            .split_once("<details>")
+            .unwrap()
+            .0;
+        let lines: Vec<&str> = form.trim().lines().collect();
+        assert!(lines.len() <= 4, "{form}");
+        assert!(lines[1].starts_with("- **A (recommended):**"), "{form}");
+        assert!(lines[2].starts_with("- **B:**"), "{form}");
+        assert!(QUESTIONS.contains("</details>"));
+    }
+
     #[test]
     fn read_rule_prefixes() {
         assert_eq!(read_rules("~/.kube"), ["Read(~/.kube)", "Read(~/.kube/**)"]);
@@ -901,6 +921,8 @@ mod tests {
         ] {
             assert!(!p.contains(var), "{var} not rendered");
         }
+        assert!(!p.contains("ask the user here") && !p.contains("Ask for confirmation"));
+        assert!(p.contains("--add-label dispatch:needs-input --remove-label dispatch:running"));
     }
 
     #[test]
@@ -1361,7 +1383,6 @@ deny = ["Bash(rm -rf *)"]
             "lint: https://ci/2".to_string(),
         ];
         let v = CiFailedVars {
-            mode: Mode::Interactive,
             repo: "acme/app",
             number: 7,
             pr: &pr,
@@ -1376,7 +1397,7 @@ deny = ["Bash(rm -rf *)"]
         assert!(p.contains("- test: https://ci/1\n- lint: https://ci/2"));
         assert!(p.contains("gh issue edit 7 --repo acme/app --add-label dispatch:ci"));
         assert!(p.contains("than before (`/slots/app/1`)"));
-        assert!(p.contains("runs in interactive mode"));
+        asks_on_github(&p);
         assert!(!p.contains('{'), "unrendered variable in {p}");
     }
 
@@ -1385,7 +1406,6 @@ deny = ["Bash(rm -rf *)"]
         let pr = IssueRef::new("acme/app", 9);
         let render = |approved| {
             render_rebase_prompt(&RebaseVars {
-                mode: Mode::Unattended,
                 repo: "acme/app",
                 number: 7,
                 pr: &pr,
@@ -1411,7 +1431,7 @@ deny = ["Bash(rm -rf *)"]
         assert!(p.contains("`git rebase origin/main` outside the sandbox"));
         assert!(p.contains("gh issue edit 7 --repo acme/app --add-label dispatch:ci"));
         assert!(!p.contains("another directory"));
-        assert!(p.contains("runs in unattended mode"));
+        asks_on_github(&p);
         assert!(!p.contains('{'), "unrendered variable in {p}");
     }
 
@@ -1419,7 +1439,6 @@ deny = ["Bash(rm -rf *)"]
     fn changes_requested_prompt_renders_all_variables() {
         let pr = IssueRef::new("acme/app", 9);
         let p = render_changes_requested_prompt(&ChangesRequestedVars {
-            mode: Mode::Unattended,
             repo: "acme/app",
             number: 7,
             pr: &pr,
@@ -1435,7 +1454,7 @@ deny = ["Bash(rm -rf *)"]
         assert!(p.contains("gh pr view 9 --repo acme/app"));
         assert!(p.contains("gh issue edit 7 --repo acme/app --add-label dispatch:ci"));
         assert!(p.contains("than before (`/slots/app/2`)"));
-        assert!(p.contains("runs in unattended mode"));
+        asks_on_github(&p);
         assert!(!p.contains('{'), "unrendered variable in {p}");
     }
 
@@ -1502,6 +1521,7 @@ deny = ["Bash(rm -rf *)"]
         );
         assert!(p.contains("epic acme/app#40: Epic"));
         assert!(p.contains("gh issue close 40 --repo acme/app"));
+        asks_on_github(&p);
         for var in [
             "{repo}",
             "{number}",

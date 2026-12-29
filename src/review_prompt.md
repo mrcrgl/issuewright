@@ -14,7 +14,8 @@ How to review:
    - Are the tests adequate? Build and run the tests the change affects (for Rust: `cargo check -p <crate>`, `cargo test -p <crate>`).
    - Does it change behaviour, configuration or anything deployed in a way the issue doesn't cover?
    - If the repository is public (`gh repo view {repo} --json visibility --jq .visibility` prints `PUBLIC`): do the PR's title, body, commit messages or code name a private repository, link to one or its issues, or name internal hostnames or addresses? That blocks: GitHub keeps the text in the history, so it has to be rewritten before merging.
-   - Does it need a step against production, a manual migration, or a decision the issue leaves open?
+   - Does it build around a capability a core service lacks, or put something into a core service that only one consumer needs? That blocks.
+   - Does it need a step against production, a manual migration, or a decision that can't be undone and the issue leaves open (public API, core services, data model, deleting)? Whatever can be undone was the author's to decide.
 4. Don't change the code. Don't commit and don't push. A new commit would no longer match `{head_sha}`, and issuewright would refuse to merge.
 5. {review_as} Decide on one verdict, then do all of its steps and stop:
    - Merge it, only when there is nothing a careful senior reviewer would block on (nits don't block; list them in the review):
@@ -25,9 +26,9 @@ How to review:
      1. {request_changes} with the findings, each with file and line, and what has to change.
      2. Comment on the issue what has to change and why, then `gh issue edit {number} --repo {repo} --add-label dispatch:changes-requested --remove-label dispatch:review`.
      issuewright resumes the session that wrote the PR with your findings. It pushes, CI runs, and a fresh review follows. After a few rounds without approval, issuewright hands the PR to a person.
-   - Don't merge it: for anything that needs production, a decision the issue leaves open, or a person for any other reason, and whenever you are unsure whether the PR can be fixed without one:
+   - Don't merge it: for anything that needs production, a decision that can't be undone and the issue leaves open, or a person for any other reason, and whenever you are unsure whether the PR can be fixed without one:
      1. {request_changes} with the findings.
-     2. Comment on the issue what has to change, why, and what a person has to decide, then `gh issue edit {number} --repo {repo} --add-label dispatch:needs-input --remove-label dispatch:review`.
+     2. Comment on the issue what a person has to decide, in the form your system prompt gives, with what has to change and why in its context. Then `gh issue edit {number} --repo {repo} --add-label dispatch:needs-input --remove-label dispatch:review`.
    - Merge it later: the PR has no defect, but it must not merge before other work does. For example, it builds on another PR that isn't merged yet, or it documents or switches on behaviour that isn't live yet. Only when each piece of that work belongs to an open issue that its own PR will close. Otherwise use "don't merge it":
      1. `gh pr review {pr_number} --repo {repo} --comment --body-file -`: the review, and which issues have to land first and why.
      2. Record each of those issues as a blocker of this issue: `gh api repos/<owner>/<repo>/issues/<blocker> --jq .id` for its id, then `gh api -X POST repos/{repo}/issues/{number}/dependencies/blocked_by -F issue_id=<id>`. Name the issues, not their PRs. If a link fails, use "don't merge it" instead.
