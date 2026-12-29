@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::body::dependencies;
 use crate::config::MergeMethod;
 use crate::model::*;
+use crate::triage::{self, Decision, Undecided};
 
 /// How an approved PR was merged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,9 +168,10 @@ impl Gh {
     }
   }
 }
-fragment said on IssueComment { id body createdAt author { login } }"#;
+fragment said on IssueComment { COMMENT }"#
+            .replace("COMMENT", COMMENT_FIELDS);
         let vars = json!({ "owner": owner, "name": name, "number": r.number });
-        let (data, errors) = self.graphql(query, vars)?;
+        let (data, errors) = self.graphql(&query, vars)?;
         let v = &data["repository"]["issueOrPullRequest"];
         if v.is_null() {
             bail!("{r}: not found; errors: {errors:?}");
@@ -613,67 +615,195 @@ fragment R on Release { tagName isDraft isPrerelease tagCommit { oid committedDa
                 bail!("creating label {name} in {repo}: {}", err.trim());
             }
         }
-        // Without --force: a repository's own `epic` label keeps its look.
-        let mut cmd = self.gh();
-        cmd.args([
-            "label",
-            "create",
-            EPIC,
-            "--repo",
-            repo,
-            "--color",
-            "5319e7",
-            "--description",
-            "Has sub-issues; set by issuewright",
-        ]);
-        let (ok, _, err) = self.run(cmd, None)?;
-        if !ok && !err.contains("already exists") {
-            bail!("creating label {EPIC} in {repo}: {}", err.trim());
+        self.create_label(repo, EPIC, "5319e7", "Has sub-issues; set by issuewright")
+    }
+
+    /// The open issues of `repos` that have sub-issues, whatever their
+    /// labels. Reads every open issue.
+    pub fn open_epics(&self, repos: &[String]) -> Result<Vec<IssueRef>> {
+        let mut out = Vec::new();
+        for repo in repos {
+            out.extend(
+                self.open_issues(repo, "number subIssuesSummary { total }")?
+                    .iter()
+                    .filter(|n| n["subIssuesSummary"]["total"].as_u64() > Some(0))
+                    .filter_map(|n| n["number"].as_u64())
+                    .map(|n| IssueRef::new(repo, n)),
+            );
+        }
+        Ok(out)
+    }
+
+    /// The open issues of `repo` nobody has decided on. Reads every open
+    /// issue, without bodies and comments.
+    pub fn undecided(&self, repo: &str) -> Result<Vec<Undecided>> {
+        let fields = "number title state createdAt labels(first: 100) { nodes { name } } subIssuesSummary { total }";
+        let issues = self.open_issues(repo, fields)?;
+        let parsed: Vec<Option<Undecided>> = issues
+            .iter()
+            .map(|v| parse_undecided(repo, v))
+            .collect::<Result<_>>()?;
+        Ok(parsed.into_iter().flatten().collect())
+    }
+
+    /// `fields` of every open issue of `repo`, 100 per query.
+    fn open_issues(&self, repo: &str, fields: &str) -> Result<Vec<Value>> {
+        let query = format!(
+            r#"query($owner: String!, $name: String!, $after: String) {{
+  repository(owner: $owner, name: $name) {{
+    issues(first: 100, after: $after, states: OPEN) {{
+      pageInfo {{ hasNextPage endCursor }}
+      nodes {{ {fields} }}
+    }}
+  }}
+}}"#
+        );
+        let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let vars = json!({ "owner": owner, "name": name, "after": after });
+            let (data, errors) = self.graphql(&query, vars)?;
+            let issues = data
+                .get("repository")
+                .and_then(|r| r.get("issues"))
+                .with_context(|| {
+                    let why = errors.iter().filter_map(|e| e["message"].as_str());
+                    let why = why.collect::<Vec<_>>().join("; ");
+                    format!("no issues of {repo} in response: {why}")
+                })?;
+            out.extend(issues["nodes"].as_array().into_iter().flatten().cloned());
+            let page = &issues["pageInfo"];
+            if page["hasNextPage"].as_bool() != Some(true) {
+                return Ok(out);
+            }
+            after = page["endCursor"].as_str().map(String::from);
+        }
+    }
+
+    /// Everything the Triage tab shows of an issue.
+    pub fn issue_detail(&self, r: &IssueRef) -> Result<Detail> {
+        let (owner, name) = r.repo.split_once('/').context("repo is not owner/name")?;
+        let query = format!(
+            r#"query($owner: String!, $name: String!, $number: Int!) {{
+  repository(owner: $owner, name: $name) {{
+    issue(number: $number) {{ {BRIEF_FIELDS} createdAt author {{ login }}
+      comments(last: 5) {{ totalCount nodes {{ {COMMENT_FIELDS} }} }} }}
+  }}
+}}"#
+        );
+        let vars = json!({ "owner": owner, "name": name, "number": r.number });
+        let (data, errors) = self.graphql(&query, vars)?;
+        let v = &data["repository"]["issue"];
+        let brief =
+            parse_brief(r, v).with_context(|| format!("{r}: not found; errors: {errors:?}"))?;
+
+        // The parent isn't a blocker, even if the body names it as one.
+        let parent = brief.parent.as_ref().map(IssueRef::key);
+        let blockers: Vec<IssueRef> = brief
+            .blockers
+            .iter()
+            .map(|d| d.r.clone())
+            .filter(|b| Some(b.key()) != parent)
+            .collect();
+        let linked: Vec<IssueRef> = blockers.iter().chain(&brief.parent).cloned().collect();
+        let mut snap = Snapshot::default();
+        // Errors are of single blockers, which then count as unresolved.
+        look_up_statuses(self, &linked, &mut snap)?;
+        let link = |r: &IssueRef| Linked {
+            r: r.clone(),
+            status: snap.others.get(&r.key()).cloned().ok_or_else(|| {
+                let why = snap.unresolved.get(&r.key()).cloned();
+                why.unwrap_or_else(|| "not found".into())
+            }),
+        };
+        Ok(Detail {
+            author: author_of(v),
+            created_at: time_at(v, "createdAt")?.context("issue without createdAt")?,
+            parent: brief.parent.as_ref().map(link),
+            blockers: blockers.iter().map(link).collect(),
+            comment_count: v["comments"]["totalCount"].as_u64().unwrap_or(0),
+            comments: nodes(v, "comments")
+                .iter()
+                .map(parse_comment)
+                .collect::<Result<_>>()?,
+            title: brief.title,
+            body: brief.body,
+            labels: brief.labels,
+        })
+    }
+
+    /// Releases, parks or closes an issue nobody has decided on. Reads it
+    /// again first, and changes nothing if someone did meanwhile.
+    pub fn decide(&self, r: &IssueRef, decision: Decision) -> Result<()> {
+        let (owner, name) = r.repo.split_once('/').context("repo is not owner/name")?;
+        let query = r#"query($owner: String!, $name: String!, $number: Int!, $parked: String!) {
+  repository(owner: $owner, name: $name) {
+    label(name: $parked) { name }
+    issue(number: $number) { state labels(first: 100) { nodes { name } } subIssuesSummary { total } }
+  }
+}"#;
+        let vars =
+            json!({ "owner": owner, "name": name, "number": r.number, "parked": STATUS_BLOCKED });
+        let (data, errors) = self.graphql(query, vars)?;
+        let v = &data["repository"]["issue"];
+        let (open, labels, sub_issues) =
+            standing(v).with_context(|| format!("{r}: not readable; errors: {errors:?}"))?;
+        if let Some(why) = triage::settled(open, &labels, sub_issues) {
+            bail!("{r} changed in the meantime: {why}. Nothing was changed.");
+        }
+        let Some(add) = decision.adds() else {
+            return self.close_as_not_planned(r);
+        };
+        if decision == Decision::Park && data["repository"]["label"].is_null() {
+            self.create_label(&r.repo, STATUS_BLOCKED, "b60205", "Parked by hand")?;
+        }
+        self.edit_labels(r, &[add], &[])?;
+        for l in decision.removes(&labels) {
+            self.remove_label(r, l).with_context(|| {
+                format!("{r} got {add}, but still has {l}; remove it on GitHub")
+            })?;
         }
         Ok(())
     }
 
-    /// The open issues of `repos` that have sub-issues, whatever their
-    /// labels. Reads every open issue, 100 per query.
-    pub fn open_epics(&self, repos: &[String]) -> Result<Vec<IssueRef>> {
-        let query = r#"query($owner: String!, $name: String!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    issues(first: 100, after: $after, states: OPEN) {
-      pageInfo { hasNextPage endCursor }
-      nodes { number subIssuesSummary { total } }
-    }
-  }
-}"#;
-        let mut out = Vec::new();
-        for repo in repos {
-            let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
-            let mut after: Option<String> = None;
-            loop {
-                let vars = json!({ "owner": owner, "name": name, "after": after });
-                let (data, errors) = self.graphql(query, vars)?;
-                let issues = data
-                    .get("repository")
-                    .and_then(|r| r.get("issues"))
-                    .with_context(|| {
-                        format!("{repo}: no issues in response; errors: {errors:?}")
-                    })?;
-                out.extend(
-                    issues["nodes"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|n| n["subIssuesSummary"]["total"].as_u64() > Some(0))
-                        .filter_map(|n| n["number"].as_u64())
-                        .map(|n| IssueRef::new(repo, n)),
-                );
-                let page = &issues["pageInfo"];
-                if page["hasNextPage"].as_bool() != Some(true) {
-                    break;
-                }
-                after = page["endCursor"].as_str().map(String::from);
-            }
+    fn close_as_not_planned(&self, r: &IssueRef) -> Result<()> {
+        let mut cmd = self.gh();
+        cmd.args([
+            "api",
+            "-X",
+            "PATCH",
+            &format!("repos/{}/issues/{}", r.repo, r.number),
+            "--input",
+            "-",
+        ]);
+        let input = json!({ "state": "closed", "state_reason": "not_planned" }).to_string();
+        let (ok, _, err) = self.run(cmd, Some(&input))?;
+        if !ok {
+            bail!("closing {r}: {}", err.trim());
         }
-        Ok(out)
+        Ok(())
+    }
+
+    /// Creates a label, unless the repository has it: then it keeps its look.
+    fn create_label(&self, repo: &str, name: &str, color: &str, description: &str) -> Result<()> {
+        let mut cmd = self.gh();
+        cmd.args([
+            "label",
+            "create",
+            name,
+            "--repo",
+            repo,
+            "--color",
+            color,
+            "--description",
+            description,
+        ]);
+        let (ok, _, err) = self.run(cmd, None)?;
+        if !ok && !err.contains("already exists") {
+            bail!("creating label {name} in {repo}: {}", err.trim());
+        }
+        Ok(())
     }
 }
 
@@ -777,11 +907,11 @@ fn label_names(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Parses the fields of `COMMENT_FIELDS`.
 fn parse_comment(c: &Value) -> Result<Comment> {
     Ok(Comment {
         id: str_at(c, &["id"]).context("comment without id")?.into(),
-        // The author is null once the account is deleted.
-        author: str_at(c, &["author", "login"]).unwrap_or("ghost").into(),
+        author: author_of(c),
         body: str_at(c, &["body"]).unwrap_or_default().into(),
         created_at: time_at(c, "createdAt")?.context("comment without createdAt")?,
     })
@@ -866,6 +996,62 @@ fn parse_pending_comment(v: &Value) -> Result<Comment> {
         bail!("no longer open at {NEEDS_INPUT}");
     }
     parse_comment(&nodes(v, "comments").pop().context("has no comment")?)
+}
+
+const COMMENT_FIELDS: &str = "id body createdAt author { login }";
+
+/// Who wrote an issue or a comment; null once the account is deleted.
+fn author_of(v: &Value) -> String {
+    str_at(v, &["author", "login"]).unwrap_or("ghost").into()
+}
+
+/// An issue as the Triage tab shows it.
+#[derive(Debug, Clone)]
+pub struct Detail {
+    pub title: String,
+    pub body: String,
+    pub author: String,
+    pub created_at: Timestamp,
+    pub labels: Vec<String>,
+    pub parent: Option<Linked>,
+    pub blockers: Vec<Linked>,
+    /// The latest ones, oldest first.
+    pub comments: Vec<Comment>,
+    pub comment_count: u64,
+}
+
+/// An issue another one refers to, with its status or why it has none.
+#[derive(Debug, Clone)]
+pub struct Linked {
+    pub r: IssueRef,
+    pub status: Result<IssueStatus, String>,
+}
+
+/// Whether an issue is open, its labels and how many sub-issues it has.
+/// `None` when any of it is missing: GitHub answers in part when it's
+/// overloaded, and an issue without its labels would pass for undecided.
+fn standing(v: &Value) -> Option<(bool, Vec<String>, u64)> {
+    let labels = v["labels"]["nodes"]
+        .as_array()?
+        .iter()
+        .map(|l| l["name"].as_str().map(String::from))
+        .collect::<Option<_>>()?;
+    let open = v["state"].as_str()? == "OPEN";
+    Some((open, labels, v["subIssuesSummary"]["total"].as_u64()?))
+}
+
+/// An open issue of `repo`, unless it's decided on.
+fn parse_undecided(repo: &str, v: &Value) -> Result<Option<Undecided>> {
+    let (open, labels, sub_issues) = standing(v).context("GitHub answered only in part")?;
+    if triage::settled(open, &labels, sub_issues).is_some() {
+        return Ok(None);
+    }
+    Ok(Some(Undecided {
+        r: IssueRef::new(repo, v["number"].as_u64().context("issue without number")?),
+        title: str_at(v, &["title"]).unwrap_or_default().into(),
+        priority: priority_of(&labels),
+        created_at: time_at(v, "createdAt")?.context("issue without createdAt")?,
+    }))
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -1484,6 +1670,17 @@ fn resolve_blockers(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
 /// Adds the status of each of `wanted`, issues or pull requests, to
 /// `snap.others`, or to `snap.unresolved` why it has none.
 pub fn fetch_statuses(gh: &Gh, wanted: &[IssueRef], snap: &mut Snapshot) -> Result<()> {
+    let unexpected = look_up_statuses(gh, wanted, snap)?;
+    if !unexpected.is_empty() {
+        eprintln!("issuewright: blocker lookup errors: {unexpected:?}");
+    }
+    Ok(())
+}
+
+/// [`fetch_statuses`], returning the errors GitHub gave besides "not found"
+/// instead of printing them.
+fn look_up_statuses(gh: &Gh, wanted: &[IssueRef], snap: &mut Snapshot) -> Result<Vec<Value>> {
+    let mut unexpected = Vec::new();
     for chunk in wanted.chunks(20) {
         let mut q = String::from("query {\n");
         for (i, r) in chunk.iter().enumerate() {
@@ -1516,17 +1713,13 @@ pub fn fetch_statuses(gh: &Gh, wanted: &[IssueRef], snap: &mut Snapshot) -> Resu
                 }
             }
         }
-        if !errors.is_empty() {
-            let unexpected: Vec<&Value> = errors
-                .iter()
-                .filter(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND"))
-                .collect();
-            if !unexpected.is_empty() {
-                eprintln!("issuewright: blocker lookup errors: {unexpected:?}");
-            }
-        }
+        unexpected.extend(
+            errors
+                .into_iter()
+                .filter(|e| e.get("type").and_then(Value::as_str) != Some("NOT_FOUND")),
+        );
     }
-    Ok(())
+    Ok(unexpected)
 }
 
 fn parse_pull_request(v: &Value) -> Result<IssueStatus> {
@@ -1650,6 +1843,19 @@ mod tests {
         root
     }
 
+    /// Makes `script` the `gh` in `dir`. It runs as `sh <script>`, not
+    /// executed: a child another test forks while the script is still open
+    /// for writing inherits that descriptor, and executing the file then
+    /// fails with ETXTBSY.
+    fn stub(dir: &std::path::Path, script: &str) -> Gh {
+        std::fs::create_dir_all(dir).unwrap();
+        let bin = dir.join("gh");
+        std::fs::write(&bin, script).unwrap();
+        let mut gh = Gh::with_token("t".into());
+        gh.bin = vec!["sh".into(), bin.display().to_string()];
+        gh
+    }
+
     /// A stub `gh` that logs its arguments and answers `pr merge` like
     /// GitHub: `--auto` on a clean PR fails, a moved head fails.
     ///
@@ -1657,8 +1863,6 @@ mod tests {
     /// test forks while the script is still open for writing inherits that
     /// descriptor, and executing the file then fails with ETXTBSY.
     fn stub_gh(dir: &std::path::Path, clean: bool) -> Gh {
-        std::fs::create_dir_all(dir).unwrap();
-        let bin = dir.join("gh");
         let script = format!(
             r#"#!/bin/sh
 echo "$*" >> "{log}"
@@ -1668,16 +1872,12 @@ exit 0
 "#,
             log = dir.join("calls").display(),
         );
-        std::fs::write(&bin, script).unwrap();
-        let mut gh = Gh::with_token("t".into());
-        gh.bin = vec!["sh".into(), bin.display().to_string()];
-        gh
+        stub(dir, &script)
     }
 
     /// A stub `gh` that logs its arguments and answers GraphQL with an issue
     /// at `label` whose latest comment is `c1`.
     fn stub_waiting(dir: &std::path::Path, label: &str) -> Gh {
-        let gh = stub_gh(dir, false);
         let issue = json!({ "data": { "repository": { "issueOrPullRequest": {
             "state": "OPEN",
             "labels": { "nodes": [{ "name": label }] },
@@ -1687,8 +1887,7 @@ exit 0
             "#!/bin/sh\ncat > /dev/null\necho \"$*\" >> '{}'\ncase \"$*\" in *graphql*) echo '{issue}';; esac\n",
             dir.join("calls").display()
         );
-        std::fs::write(dir.join("gh"), script).unwrap();
-        gh
+        stub(dir, &script)
     }
 
     #[test]
@@ -1724,6 +1923,142 @@ exit 0
             assert_eq!(calls(&dir), ["api graphql --input -"]);
         }
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A stub `gh` that logs its arguments and what it's sent, and answers
+    /// GraphQL with `first`, or with `then` once a cursor is sent.
+    fn stub_graphql(dir: &std::path::Path, first: &Value, then: &Value) -> Gh {
+        let script = format!(
+            r#"#!/bin/sh
+case "$*" in *"--input -"*) input=$(cat);; esac
+case "$*" in
+  *graphql*) case "$input" in *'"after":"c1"'*) cat '{dir}/then';; *) cat '{dir}/first';; esac;;
+  *) echo "$* $input" >> '{dir}/calls';;
+esac
+"#,
+            dir = dir.display()
+        );
+        let gh = stub(dir, &script);
+        std::fs::write(dir.join("first"), first.to_string()).unwrap();
+        std::fs::write(dir.join("then"), then.to_string()).unwrap();
+        gh
+    }
+
+    #[test]
+    fn a_decision_changes_only_an_undecided_issue() {
+        let root = std::env::temp_dir().join(format!("issuewright-decide-{}", std::process::id()));
+        let r = IssueRef::new("o/r", 7);
+        // What `decision` sends for an issue in `state` with `labels`.
+        let run = |name: &str, decision, state: &str, labels: &[&str], parked: Value| {
+            let labels: Vec<Value> = labels.iter().map(|l| json!({ "name": l })).collect();
+            let answer = json!({ "data": { "repository": {
+                "label": parked,
+                "issue": { "state": state, "labels": { "nodes": labels }, "subIssuesSummary": { "total": 0 } },
+            } } });
+            let dir = root.join(name);
+            let result = stub_graphql(&dir, &answer, &Value::Null).decide(&r, decision);
+            (result, calls(&dir))
+        };
+        let exists = || json!({ "name": STATUS_BLOCKED });
+
+        let (ok, sent) = run(
+            "release",
+            Decision::Release,
+            "OPEN",
+            &["bug", "status:triage"],
+            Value::Null,
+        );
+        ok.unwrap();
+        assert_eq!(
+            sent,
+            [
+                r#"api -X POST repos/o/r/issues/7/labels --input - {"labels":["dispatch:ready"]}"#,
+                "api -X DELETE repos/o/r/issues/7/labels/status:triage ",
+            ]
+        );
+        let add =
+            r#"api -X POST repos/o/r/issues/7/labels --input - {"labels":["status:blocked"]}"#;
+        let (ok, sent) = run("park", Decision::Park, "OPEN", &["bug"], exists());
+        ok.unwrap();
+        assert_eq!(sent, [add]);
+        let (ok, sent) = run("park-new", Decision::Park, "OPEN", &[], Value::Null);
+        ok.unwrap();
+        assert!(sent[0].starts_with("label create status:blocked --repo o/r "));
+        assert_eq!(sent[1..], [add]);
+        let (ok, sent) = run("close", Decision::Close, "OPEN", &[STATUS_TRIAGE], exists());
+        ok.unwrap();
+        assert_eq!(
+            sent,
+            [
+                r#"api -X PATCH repos/o/r/issues/7 --input - {"state":"closed","state_reason":"not_planned"}"#
+            ]
+        );
+
+        for (name, state, label, why) in [
+            ("closed", "CLOSED", "bug", "it is closed"),
+            ("running", "OPEN", RUNNING, "it has dispatch:running"),
+        ] {
+            for decision in [Decision::Release, Decision::Park, Decision::Close] {
+                let (result, sent) = run(name, decision, state, &[label], exists());
+                let err = format!("{:#}", result.unwrap_err());
+                assert!(err.contains(why), "{err}");
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn undecided_issues_are_read_to_the_last_page() {
+        let root = std::env::temp_dir().join(format!("issuewright-pages-{}", std::process::id()));
+        let issue = |number: u64, label: &str| {
+            json!({
+                "number": number, "title": "t", "state": "OPEN", "createdAt": "2026-12-01T10:00:00Z",
+                "labels": { "nodes": [{ "name": label }] }, "subIssuesSummary": { "total": 0 },
+            })
+        };
+        let page = |more: bool, nodes: Vec<Value>| {
+            json!({ "data": { "repository": { "issues": {
+                "pageInfo": { "hasNextPage": more, "endCursor": "c1" }, "nodes": nodes,
+            } } } })
+        };
+        let first = page(true, vec![issue(1, "priority:P1"), issue(2, READY)]);
+        let then = page(false, vec![issue(3, "bug")]);
+        let found = stub_graphql(&root, &first, &then).undecided("o/r").unwrap();
+        let found: Vec<_> = found.iter().map(|i| (i.r.number, i.priority)).collect();
+        assert_eq!(found, [(1, 1), (3, 5)]);
+
+        // Without its labels, a released issue would pass for undecided.
+        let mut partial = issue(4, READY);
+        partial["labels"] = Value::Null;
+        let gh = stub_graphql(&root, &page(false, vec![partial]), &Value::Null);
+        assert!(gh.undecided("o/r").is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Reads only: `ISSUEWRIGHT_LIVE_REPO=owner/name cargo test live_triage -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_triage() {
+        let repo = std::env::var("ISSUEWRIGHT_LIVE_REPO").expect("ISSUEWRIGHT_LIVE_REPO");
+        let gh = Gh::new(None).unwrap();
+        let found = gh.undecided(&repo).unwrap();
+        println!("{} undecided", found.len());
+        for i in found.iter().take(3) {
+            let d = gh.issue_detail(&i.r).unwrap();
+            println!(
+                "{} P{} {:?} by {} labels={:?} parent={:?} blockers={:?} comments={}/{}",
+                i.r,
+                i.priority,
+                d.title,
+                d.author,
+                d.labels,
+                d.parent.map(|p| p.r),
+                d.blockers,
+                d.comments.len(),
+                d.comment_count
+            );
+        }
     }
 
     fn calls(dir: &std::path::Path) -> Vec<String> {

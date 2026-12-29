@@ -32,6 +32,8 @@ pub const ALL_LABELS: [&str; 8] = [
 ];
 
 pub const STATUS_BLOCKED: &str = "status:blocked";
+/// What some repositories put on issues nobody has decided on.
+pub const STATUS_TRIAGE: &str = "status:triage";
 /// Marks an epic even before (or without) native sub-issues.
 pub const TYPE_EPIC: &str = "type:epic";
 /// Marks the sub-issue whose PR is the epic's design. You merge that PR
