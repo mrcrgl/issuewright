@@ -21,7 +21,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
@@ -351,28 +350,31 @@ fn check_rerun(run: &Value, branch: &str, default_branch: &str) -> Result<()> {
 
 fn rerun_ci(rec: &Record, run: u64) -> Result<()> {
     let token = rec.gh_token().context("the session has no GitHub token")?;
-    let http = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .user_agent("issuewright")
-        .build();
-    let api = |method: &str, path: &str| {
-        http.request(method, &format!("https://api.github.com/{path}"))
-            .set("Authorization", &format!("Bearer {token}"))
-            .set("Accept", "application/vnd.github+json")
-            .set("X-GitHub-Api-Version", "2022-11-28")
+    let http = crate::http::agent();
+    let url = |path: &str| format!("https://api.github.com/{path}");
+    let auth = format!("Bearer {token}");
+    let get = |path: &str| {
+        crate::http::json(
+            http.get(url(path))
+                .header("Authorization", &auth)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .call(),
+        )
     };
-    let repo: Value = api("GET", &format!("repos/{}", rec.repo))
-        .call()
-        .map_err(http_error)?
-        .into_json()?;
+    let repo = get(&format!("repos/{}", rec.repo))?;
     let default = repo["default_branch"].as_str().unwrap_or("main");
     let path = format!("repos/{}/actions/runs/{run}", rec.repo);
-    let r: Value = api("GET", &path).call().map_err(http_error)?.into_json()?;
+    let r = get(&path)?;
     check_rerun(&r, &rec.branch, default)?;
-    api("POST", &format!("{path}/rerun-failed-jobs"))
-        .call()
-        .map_err(http_error)
-        .context("re-running the failed jobs")?;
+    crate::http::json(
+        http.post(url(&format!("{path}/rerun-failed-jobs")))
+            .header("Authorization", &auth)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send_empty(),
+    )
+    .context("re-running the failed jobs")?;
     let attempt = r["run_attempt"].as_u64().unwrap_or(1) + 1;
     println!(
         "Re-running the failed jobs of run {run} ({}), attempt {attempt}: {}",
@@ -380,16 +382,6 @@ fn rerun_ci(rec: &Record, run: u64) -> Result<()> {
         r["html_url"].as_str().unwrap_or_default()
     );
     Ok(())
-}
-
-fn http_error(e: ureq::Error) -> anyhow::Error {
-    match e {
-        ureq::Error::Status(code, r) => {
-            let body = r.into_string().unwrap_or_default();
-            anyhow::anyhow!("HTTP {code}: {}", body.trim())
-        }
-        other => other.into(),
-    }
 }
 
 /// The user's home directory as passwd names it.

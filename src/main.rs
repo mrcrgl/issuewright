@@ -11,6 +11,7 @@ mod github;
 mod graph;
 mod health;
 mod hook;
+mod http;
 mod model;
 mod overlay;
 mod panel;

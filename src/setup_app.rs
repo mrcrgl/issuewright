@@ -205,25 +205,16 @@ struct Created {
 }
 
 fn convert(code: &str) -> Result<Created> {
-    let http = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .user_agent("issuewright")
-        .build();
-    let v: Value = http
-        .post(&format!(
-            "https://api.github.com/app-manifests/{code}/conversions"
-        ))
-        .set("Accept", "application/vnd.github+json")
-        .set("X-GitHub-Api-Version", "2022-11-28")
-        .call()
-        .map_err(|e| match e {
-            ureq::Error::Status(c, r) => {
-                anyhow::anyhow!("HTTP {c}: {}", r.into_string().unwrap_or_default().trim())
-            }
-            other => other.into(),
-        })
-        .context("exchanging the code for the app's credentials")?
-        .into_json()?;
+    let v = crate::http::json(
+        crate::http::agent()
+            .post(format!(
+                "https://api.github.com/app-manifests/{code}/conversions"
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send_empty(),
+    )
+    .context("exchanging the code for the app's credentials")?;
     let s = |k: &str| v[k].as_str().map(String::from);
     Ok(Created {
         id: v["id"].as_u64().context("no app id in GitHub's answer")?,
