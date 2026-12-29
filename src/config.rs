@@ -81,6 +81,10 @@ pub struct Config {
     /// the epic's acceptance criteria and closes it. On by default.
     #[serde(default = "yes")]
     pub check_epics: bool,
+    /// Hold the sub-issues of a `type:epic` issue back until you merged the
+    /// PR of its `type:design` sub-issue. On by default.
+    #[serde(default = "yes")]
+    pub require_design: bool,
     /// Close a session's tmux window this many seconds after its issue reached
     /// its end label (`dispatch:review`, or a reviewer's verdict), which frees
     /// the slot. Sessions normally exit on their own at that point (their

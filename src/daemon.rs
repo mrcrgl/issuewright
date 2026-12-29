@@ -234,6 +234,14 @@ impl Daemon {
         self.cfg.repos.iter().map(|r| r.name.clone()).collect()
     }
 
+    fn snapshot(&self) -> Result<Snapshot> {
+        let mut snap = fetch_snapshot(&self.gh, &self.repos())?;
+        if self.cfg.require_design {
+            crate::design::require(&mut snap);
+        }
+        Ok(snap)
+    }
+
     fn policy(&self) -> Policy {
         Policy {
             blocker_done: self.cfg.blocker_done,
@@ -300,7 +308,7 @@ impl Daemon {
             Some(self.state.instance_lock()?)
         };
         if self.opts.dry_run {
-            let snap = fetch_snapshot(&self.gh, &self.repos())?;
+            let snap = self.snapshot()?;
             let locks = self.state.locks()?;
             let plan = schedule(
                 &snap,
@@ -367,7 +375,7 @@ impl Daemon {
                     break;
                 }
             }
-            let snap = fetch_snapshot(&self.gh, &self.repos())?;
+            let snap = self.snapshot()?;
             self.handle_ended(&snap)?;
         }
         if self.stop.load(Ordering::SeqCst) {
@@ -486,7 +494,7 @@ impl Daemon {
     /// At start: drop locks whose session is gone, and hand orphaned
     /// `dispatch:running` issues back to you.
     fn reconcile(&self) -> Result<()> {
-        let snap = fetch_snapshot(&self.gh, &self.repos())?;
+        let snap = self.snapshot()?;
         self.handle_ended(&snap)?;
         let locks = self.state.locks()?;
         for i in &snap.issues {
@@ -637,7 +645,7 @@ impl Daemon {
     fn cycle(&mut self) -> Result<Vec<SlotLock>> {
         // First, so that a slow or failing poll doesn't let a token expire.
         self.refresh_tokens();
-        let mut snap = fetch_snapshot(&self.gh, &self.repos())?;
+        let mut snap = self.snapshot()?;
         self.move_review_labels_to_issues(&snap)?;
         if self.opts.mode == Mode::Interactive {
             self.close_done(&snap)?;
@@ -665,6 +673,7 @@ impl Daemon {
         };
         self.comment_unresolvable(&plan)?;
         self.comment_epics_without_sub_issues(&snap)?;
+        self.comment_epics_without_design(&snap);
 
         let mut plan_out = plan.clone();
         plan_out.notes.extend(self.epic_notes.iter().cloned());
@@ -768,6 +777,29 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    /// Says once on an epic without a design issue why its sub-issues wait.
+    /// The epic may be in a repository issuewright can't write to; that
+    /// doesn't stop the poll.
+    fn comment_epics_without_design(&self, snap: &Snapshot) {
+        for epic in crate::design::missing(snap) {
+            let res = self.comment_once(
+                &epic,
+                &format!("epic-without-design:{epic}"),
+                &format!(
+                    "This epic has no design yet, so its sub-issues wait. Create an issue for the design, label it \
+                     `{TYPE_DESIGN}`, link it as a sub-issue of this epic and release it with `{READY}`: a session \
+                     writes the design document and opens a PR. The other sub-issues start once you merged that PR.\n\n\
+                     If an approved design exists already, link its closed issue with the label `{TYPE_DESIGN}` instead."
+                ),
+            );
+            if let Err(e) = res {
+                self.error(&format!(
+                    "{epic}: commenting on its missing design failed: {e:#}"
+                ));
+            }
+        }
     }
 
     fn comment_unresolvable(&self, plan: &Plan) -> Result<()> {
@@ -1066,7 +1098,7 @@ impl Daemon {
                 moved_from: moved_from.as_deref(),
             }),
             None => session::render_prompt(
-                &session::load_template(&self.cfg, Kind::Implement)?,
+                &session::implement_template(&self.cfg, &issue.status)?,
                 &session::PromptVars {
                     repo: &issue.r().repo,
                     number: issue.r().number,
@@ -1552,6 +1584,15 @@ impl Daemon {
             {
                 continue;
             }
+            // You approve a design by merging it; no reviewer does.
+            if issue.status.has_label(TYPE_DESIGN) {
+                self.hand_back(
+                    issue.r(),
+                    REVIEW,
+                    &design_ready("issuewright doesn't review or merge a design."),
+                )?;
+                continue;
+            }
             let pr = match self.gh.open_pr(issue.r()) {
                 Ok(Some(pr)) if !pr.draft => pr,
                 Ok(Some(pr)) => {
@@ -1879,12 +1920,16 @@ impl Daemon {
             }
         }
         if verdict == CiVerdict::Green && !conflicts {
-            self.gh.edit_labels(r, &[REVIEW], &[CI])?;
             let what = if checks.state.is_some() {
                 "CI is green"
             } else {
                 "No checks reported"
             };
+            if issue.status.has_label(TYPE_DESIGN) {
+                let what = format!("{what} on {} at `{}`.", pr.r, checks.head_sha);
+                return self.hand_back(r, CI, &design_ready(&what));
+            }
+            self.gh.edit_labels(r, &[REVIEW], &[CI])?;
             self.gh.comment(
                 r,
                 &format!(
@@ -2386,6 +2431,14 @@ impl Daemon {
         done.insert(key.to_string());
         self.state.save_commented(&done)
     }
+}
+
+/// The comment that hands an epic's design to you, after `lead`.
+fn design_ready(lead: &str) -> String {
+    format!(
+        "{lead} This is the epic's design, so it waits for you: merge the PR to approve it, and the epic's other \
+         sub-issues can start. To have it changed, say what in a comment here and replace `{NEEDS_INPUT}` with `{READY}`."
+    )
 }
 
 /// After a merge of an approved PR: the label to add, the comment's
@@ -2898,6 +2951,7 @@ mod tests {
             sub_issues_completed: 0,
             native_blockers: vec![],
             body_blockers: vec![],
+            lacks_design: false,
         }
     }
 

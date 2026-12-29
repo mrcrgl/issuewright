@@ -33,6 +33,9 @@ flowchart TD
     I1 --> I2{"Own failure,<br/>under 3 rounds?"}
     I2 -- "yes" --> I3["Reads failed logs, fixes, pushes"] --> H1
     I2 -- "no" --> NI
+    I -- "green, and it is<br/>an epic's design" --> DS["dispatch:needs-input<br/>you merge the design PR to approve it"]
+    DS -- "merged: the epic's other<br/>sub-issues can start" --> W
+    DS -. "you want changes: comment,<br/>dispatch:ready" .-> A
     I -- "green, or no checks<br/>after 3 minutes" --> M["issuewright comments,<br/>dispatch:review"]
 
     NI["dispatch:needs-input<br/>comment says why"] --> NI2(["You answer in the issue<br/>and set dispatch:ready"]) --> A
@@ -91,13 +94,13 @@ flowchart TD
     P3a -- "yes" --> P3b["dispatch:needs-input + comment"]
     P3a -- "no" --> P4
     P3b --> P4
-    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>red: resume the session that pushed"]
+    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>(an epic's design: dispatch:needs-input)<br/>red: resume the session that pushed"]
     P4a --> P4b["Check dispatch:merging PRs<br/>conflicting: auto-merge off,<br/>resume the session to rebase"]
     P4b --> P4c["Sessions whose question waited question_timeout_secs:<br/>told to move it to GitHub and stop"]
     P4c --> P5["Start reviews (auto_merge repos<br/>with the review app installed)<br/>for dispatch:review issues with no session"]
     P5 --> P5a["Start epic checks for epics<br/>whose sub-issues are all closed"]
     P5a --> P6["Schedule dispatch:ready issues"]
-    P6 --> P7["Comment once on unresolvable blockers<br/>and on type:epic issues without sub-issues"]
+    P6 --> P7["Comment once on unresolvable blockers<br/>and on type:epic issues without sub-issues<br/>or without a design"]
     P7 --> P7a["Claim free slots in scheduled order"]
     P7a --> P8["Write status.json for issuewright status"]
     P8 --> P0
@@ -117,7 +120,9 @@ flowchart TD
     C3 -- "yes" --> SK
     C3 -- "no" --> C4{"Every blocker done?<br/>native blocked-by, and the<br/>Dependencies / Blockers section"}
     C4 -- "no, or unresolvable" --> WT(["Waits"])
-    C4 -- "yes" --> C5{"Its epic started?"}
+    C4 -- "yes" --> CD{"Sub-issue of a type:epic:<br/>its type:design sub-issue done?"}
+    CD -- "no, or it has none" --> WT
+    CD -- "yes, or not needed" --> C5{"Its epic started?"}
     C5 -- "yes" --> G1["Group 1, first:<br/>epic priority, epic start,<br/>issues waiting on it, sub-issue order,<br/>priority, age"]
     C5 -- "no" --> C6{"max_started_epics reached?"}
     C6 -- "yes, and it has an epic" --> WT
@@ -127,5 +132,7 @@ flowchart TD
     C7 -- "no" --> WT
     C7 -- "yes" --> CL(["Claimed"])
 ```
+
+A design is needed only under a `type:epic` parent, and not for the design issue itself or an epic without one whose implementation has already begun.
 
 A blocker is done when it is closed as completed or, with `blocker_done = "merged_or_closed"`, when a PR that closes it has merged into its default branch.

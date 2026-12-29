@@ -52,6 +52,8 @@ issuewright watch                                          # live screen: sessio
 | `dispatch:approved` | the reviewer session (`auto_merge`) | The reviewer approved the PR |
 | `dispatch:merging` | issuewright (`auto_merge`) | issuewright enabled auto-merge on the approved PR, which waits for its checks; if the PR conflicts, issuewright resumes its session to rebase |
 
+Two labels of yours tell issuewright what an issue is: `type:epic` marks an epic, `type:design` the sub-issue that designs it (see [Designing an epic](#designing-an-epic)).
+
 When issuewright claims an issue, it swaps `dispatch:ready` for `dispatch:running` and comments with the slot, branch and session name. To release an issue again after `dispatch:needs-input`, answer in the issue and set `dispatch:ready`. The next session reads the comments; if the branch was already pushed, it continues from that branch.
 
 ## Scheduling
@@ -60,6 +62,7 @@ Every `poll_interval_secs`, issuewright reads all open issues with a `dispatch:*
 
 1. **Candidates.** Open `dispatch:ready` issues. Issues labeled `status:blocked` are skipped, and so are epics (issues with sub-issues, or labeled `type:epic`); only an epic's sub-issues are scheduled. Sub-issues count only when linked as GitHub sub-issues, not when the epic merely lists them. For a released `type:epic` issue without sub-issues, issuewright comments once with how to fix it.
 2. **Dependencies.** An issue is runnable only when every blocker is done. Blockers come from GitHub's native "blocked by" relations (cross-repository included) and from issue references under a `Dependencies / Blockers` heading in the issue body. References elsewhere in the body don't count, but every reference in that section does, including ones mentioned only as background. The exception is a section that opens with "None" (or "n/a", "No blockers", "Keine"): it declares no blockers, and the references after it are context. A blocker is done when it is closed as completed, or (with `blocker_done = "merged_or_closed"`, the default) when a PR that *closes* it has merged into its default branch. A PR that only mentions it (`Part of #…`) doesn't count. A blocker that can't be resolved, such as an unreadable repository or a missing issue, keeps the dependent waiting, and issuewright comments on the dependent once.
+   The epic's design is a blocker too: see [Designing an epic](#designing-an-epic).
 3. **Started epics first.** An epic counts as started once one of its sub-issues is closed, has a merged PR, carries `dispatch:running`/`review`/`needs-input`, or `status:in-progress`/`status:review`. Runnable sub-issues of started epics go before everything else. Started epics are ordered by the epic's priority, then by start time: the earliest close among its sub-issues or issuewright's first claim; GitHub doesn't say when a person started one, so the epic's creation time stands in. With `max_started_epics = N`, no sub-issue of an unstarted epic starts while N started epics still have open sub-issues.
 4. **Order inside a group.** The epic's sub-issue order, then priority (`priority:P0`…`P4`, or the legacy `P0`…`P4`), then age. One thing goes before the sub-issue order and age, though not before priority: how many ready issues wait on an issue, directly or through others. The issue that frees the most work comes first, so a blocker with a long chain behind it starts before an unrelated issue of the same priority. The queue shows the count as `unlocks N`.
 5. **Capacity.** Slots are filled from the top, within `max_sessions` overall and each repository's `slots`. A repository with no free slot doesn't hold back issues of other repositories. With `max_in_ci = N` on a repository, it claims no new issue while N of its issues wait for CI (`dispatch:ci`). A session finishes faster than CI does, so without a limit open PRs pile up behind the runners, conflict with each other as they merge, and run CI again after each rebase. CI fixes, rebases and reviews still start, since they move PRs out of that queue. Two more things hold issues back here: an issue whose session failed to start waits before its next attempt (see [When issuewright itself fails](#when-issuewright-itself-fails)), and no new session of any kind starts while resources are short. A ready `priority:P0` issue goes first: each poll claims it before CI fixes, rebases and reviews take the free slots, and neither `max_in_ci` nor a hold for load keeps it back. Its blockers, `max_sessions`, the repository's slots and a hold for disk space still do; a running session is never stopped for it.
@@ -125,9 +128,24 @@ Keys:
 
 The summary adds p90s, the share of PRs with a red CI round, the share of implementing sessions (fresh or resumed) that ended with you, and output tokens per approval. Each model turn counts once, even when issuewright copied its transcript to resume it in another slot. Reading all transcripts takes a few seconds; `--no-tokens` skips it. Neither the command nor the tab calls GitHub, so the time from approval to merge isn't included.
 
+## Designing an epic
+
+None of the sub-issues of a `type:epic` issue starts before you approved the epic's design (`require_design`, on by default). This is how it goes:
+
+1. The epic gets a sub-issue labeled `type:design`, released with `dispatch:ready`. issuewright creates the label. The other sub-issues can be `dispatch:ready` already; they wait on the design like on any blocker.
+2. A session writes the design document and opens a PR with nothing else in it. The document has the rough public API (resources, fields, endpoints, a proto draft), the flows as Mermaid diagrams, and what the epic needs from other services: for each capability whether it exists, and if not, the epic that has to deliver it first or the different way taken on purpose. What the session is told is in [`src/design_prompt.md`](src/design_prompt.md), which is added to the prompt, a custom `prompt_template` included.
+3. Once CI is green, issuewright sets `dispatch:needs-input` on the design issue. It never reviews or merges this PR itself, not even with `auto_merge`.
+4. **You merge the PR. That is the approval,** and the other sub-issues start; their sessions are told to follow the design. To have it changed, comment on the design issue and set `dispatch:ready`.
+
+If sub-issues are ready but the epic has no `type:design` sub-issue, they wait, issuewright comments once on the epic, and `issuewright watch` lists the epic under what needs you. If the design was approved elsewhere, link a `type:design` issue closed as completed; one closed as not planned doesn't count.
+
+No design is asked for:
+- under a parent without `type:epic`, such as an issue that a session split into parts;
+- in an epic without a `type:design` sub-issue where implementation has begun: another sub-issue is running, in review, merged or closed as completed. That covers epics from before this rule, and follow-ups.
+
 ## Splitting and closing epics
 
-**Splitting.** A session that finds its issue too big for one PR doesn't start it. It proposes parts (each with a goal, acceptance criteria and its dependencies on earlier parts) and asks you. In unattended mode it writes the proposal as a comment and sets `dispatch:needs-input`. Once you confirm, it creates the parts as sub-issues of the issue, in order. Each part gets the issue's labels (priority, type, area, ...) except `dispatch:*` and `type:epic`, plus `dispatch:ready`. The session then removes `dispatch:running` from the issue. issuewright sees an issue with open sub-issues and no `dispatch:running`, closes the session's window at once, and from the next poll on schedules the parts like any epic's sub-issues. The original issue is now their parent and is never claimed itself.
+**Splitting.** A session that finds its issue too big for one PR doesn't start it. It proposes parts (each with a goal, acceptance criteria and its dependencies on earlier parts) and asks you. In unattended mode it writes the proposal as a comment and sets `dispatch:needs-input`. Once you confirm, it creates the parts as sub-issues of the issue, in order. Each part gets the issue's labels (priority, type, area, ...) except `dispatch:*`, `type:epic` and `type:design`, plus `dispatch:ready`. The session then removes `dispatch:running` from the issue. issuewright sees an issue with open sub-issues and no `dispatch:running`, closes the session's window at once, and from the next poll on schedules the parts like any epic's sub-issues. The original issue is now their parent and is never claimed itself.
 
 **Closing an epic.** When all sub-issues of an epic are closed, issuewright starts an epic-check session `<repo>#<number>-epic` (with `check_epics`, on by default). It covers epics that issuewright scheduled sub-issues of, and epics carrying a `dispatch:*` label. The session runs on the current default branch and can't commit or push. It checks each acceptance criterion of the epic against the merged code, PRs and sub-issues, and ticks the met checkboxes in the epic's body.
 - All met: it comments the evidence and closes the epic.
@@ -328,7 +346,7 @@ Check the result with `issuewright show-session <owner/name>` before relying on 
 The built-in prompt is [`src/prompt.md`](src/prompt.md). Replace it with `prompt_template`, which takes the variables `{repo}`, `{number}`, `{title}`, `{mode}`, `{branch}`, `{branch_note}`, `{epic}` and `{blockers}`. It tells the session to:
 
 - read the issue, the epic and the blockers' PRs;
-- if the issue is really an epic, not implement it but propose labeling it `type:epic` and linking its parts as sub-issues, and do so only once you confirm;
+- if the issue is really an epic, not implement it but propose labeling it `type:epic` and linking its parts as sub-issues, with a `type:design` issue if there is none, and do so only once you confirm;
 - if the issue is too big for one PR, propose a split, and create the parts as `dispatch:ready` sub-issues only once you confirm (see [Splitting and closing epics](#splitting-and-closing-epics));
 - follow the repository's own rules;
 - build and test only what the change affects;

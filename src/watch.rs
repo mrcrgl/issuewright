@@ -1047,6 +1047,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
             End::Unresolvable(w) => {
                 format!("can't be looked up ({w}): fix the reference in {held}")
             }
+            End::NoDesign => "epic without a design: add a type:design sub-issue".into(),
             End::Cycle(m) => format!(
                 "deadlock: {} wait on each other; drop one dependency",
                 v.names(m, &s.at)
