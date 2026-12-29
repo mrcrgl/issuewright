@@ -183,7 +183,7 @@ The next poll frees the slot. The conversation stays resumable with `claude --re
 
 A session decides itself what can be undone (splitting an issue, the order of the work, internal structure) and gives its reason in a comment. It asks you only about what can't: the public API, core services, the data model, deleting things, or a step it can't do without you. When a core service lacks a capability the work needs, the session doesn't build around it: it creates an issue for the capability, records it as a blocker, and leaves its own issue waiting. If that capability changes a public API, a core service or the data model, the new issue goes to `dispatch:needs-input` with the question, not to `dispatch:ready`.
 
-Questions are comments on the issue, in both modes, never dialogs in the terminal. Every question has the same form, short enough to be read aloud and answered with a letter:
+Questions are comments on the issue, in both modes, never dialogs in the terminal: issuewright denies every session the `AskUserQuestion` tool, whatever the config says. Its dialog blocks in the middle of a turn, where `question_timeout_secs` (below) can't see it, so an unanswered one would hold the slot without a limit. Every question has the same form, short enough to be read aloud and answered with a letter:
 
 ```markdown
 **Question:** Should access rules support conditions in general, or only for network interfaces?
@@ -206,7 +206,7 @@ Answer in a comment and set `dispatch:ready`. The next claim resumes that conver
 
 A session that still ends its turn with a question in the terminal, for example because you were talking to it, holds its slot until you answer. A turn that ends while the session still has work means it's waiting for you: its `Stop` hook marks the slot as waiting, and a `UserPromptSubmit` hook (`issuewright prompt-hook`) clears the mark when anyone answers, in the terminal or the Claude app. A turn that ends while one of the session's background shells or agents still runs is not a wait: the hook reads the session's transcript, sets no mark (and clears an old one), and Claude Code starts the next turn when the task reports back. Input the hook doesn't see, such as a `!` shell command typed into the session, restarts the wait too: issuewright reads the newest input in the session's transcript, which tool results and background tasks reporting back are not. `issuewright watch` shows such a session as "asks you".
 
-When nobody answers within `question_timeout_secs` (default 900; 0 waits forever), issuewright types a message into the session: commit and push the work worth keeping, write the question as a comment on the issue in the form above, set `dispatch:needs-input`, and stop. The Stop hook then closes the window, and the slot is free for other work. From there it goes on like any other question.
+That covers every question left in the terminal, since a session can only ask there by ending its turn. When nobody answers within `question_timeout_secs` (default 900; 0 waits forever), issuewright types a message into the session: commit and push the work worth keeping, write the question as a comment on the issue in the form above, set `dispatch:needs-input`, and stop. The Stop hook then closes the window, and the slot is free for other work. From there it goes on like any other question.
 
 ### Waiting for CI without a slot
 
@@ -349,7 +349,7 @@ Sessions must not reach production. Scrubbing the environment alone doesn't achi
    - The home directory is read-only, except the slot, its temp dir, the base clone's `.git` and `CARGO_HOME`. `CARGO_HOME/bin` and the directory of issuewright's own binary stay read-only even so: what is in them runs outside the sandbox, as issuewright's hooks do.
    - Network access goes only through a proxy that allows `allowed_domains`: GitHub and the package registries by default. Plain `ssh` and connections to internal hosts fail.
 2. **Read rules.** `Read(...)` deny rules block the same paths for Claude's file tools.
-3. **Deny rules.** Built in: `gh pr merge`, `gh workflow run`, `gh run rerun`, `gh api …dispatches…`/`…merge…`, and pushes to `main`/`master`, because a merge or a workflow dispatch can deploy. Add your own, such as `kubectl`, `helm` or `ansible-playbook`, with `session.deny` and per repository with `deny`.
+3. **Deny rules.** Built in: `gh pr merge`, `gh workflow run`, `gh run rerun`, `gh api …dispatches…`/`…merge…`, and pushes to `main`/`master`, because a merge or a workflow dispatch can deploy. Add your own, such as `kubectl`, `helm` or `ansible-playbook`, with `session.deny` and per repository with `deny`. `AskUserQuestion` is always denied, also with `builtin_deny = false` or raw settings of your own (see [Questions](#questions)).
 
    Allow rules let a session's routine steps through without a prompt, and in `auto` mode without the classifier, which otherwise refuses some of them now and then: reading CI (`gh pr checks`, `gh run view`, `gh api repos/…/actions/…`), viewing, creating and commenting on PRs and issues, `gh issue edit`, and `git push --force-with-lease`. The deny rules still win over them. `session.builtin_allow = false` drops them. A rule matches only a command on its own: one with a heredoc, `cd`, `&&`, `;` or a pipe still goes to the classifier. So the system prompt of implementing sessions tells them to create issues, in their own repository or another one (a follow-up, or the console or SDK change an API change calls for), as `gh issue create --repo <owner/name> … --body-file <file>` alone. Earlier sessions wrote the body in a heredoc, and the classifier refused about one in eight of those calls, most often a ticket in another repository, as information leakage.
 4. **issuewright's session commands.** A few steps a session needs, the sandbox or the deny rules keep it from doing. issuewright offers them as `issuewright session …`, which runs outside the sandbox and does one fixed thing to the session's own slot:
@@ -366,7 +366,7 @@ The GitHub token is the remaining risk: it can do whatever its account can. Give
 
 ### Changing the permissions
 
-Nothing above is fixed in the binary; everything can be changed in the config. Sessions also read your own `~/.claude/settings.json`, because `HOME` is kept, so your usual allow rules and default mode apply. issuewright's `--settings` file goes on top of them, and Claude Code merges permission lists across files.
+Except for the denied `AskUserQuestion`, nothing above is fixed in the binary; everything can be changed in the config. Sessions also read your own `~/.claude/settings.json`, because `HOME` is kept, so your usual allow rules and default mode apply. issuewright's `--settings` file goes on top of them, and Claude Code merges permission lists across files.
 
 | To... | Set |
 |---|---|

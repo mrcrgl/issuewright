@@ -11,7 +11,7 @@ What the issue, its epic or a merged design document already decides is decided:
 
 If a core service lacks a capability this work needs, never build around it: no special case in the core service, no copy of its logic elsewhere. Stop; the missing capability is a prerequisite with an issue of its own.
 
-Ask in a comment on the issue (or the pull request, if that is what you work on), never in the terminal and never with the AskUserQuestion tool: on a phone, that dialog shows the question without its context. Then set `dispatch:needs-input` as your instructions say, and stop. If the user talks to you in the terminal, answer there as usual.
+Ask in a comment on the issue (or the pull request, if that is what you work on), never in the terminal. The AskUserQuestion tool is denied: its dialog would hold the slot without a time limit, and on a phone it shows the question without its context. Then set `dispatch:needs-input` as your instructions say, and stop. If the user talks to you in the terminal, answer there as usual.
 
 The comment has exactly this form, in the language the issue is written in:
 
