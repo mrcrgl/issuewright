@@ -185,7 +185,7 @@ The first session in a new slot stops at Claude Code's "trust this folder" promp
 
 ## Review and merge
 
-With `auto_merge = true` on a repository and a [review app](#the-review-app) installed on it, a `dispatch:review` issue doesn't wait for you:
+With `auto_merge = true` on a repository and a [review app](#the-review-app) installed on it (or [`review_without_app`](#reviews-without-the-app)), a `dispatch:review` issue doesn't wait for you:
 
 1. Once the issue's own session is gone (it exited, or was closed by you or by `close_done_after_secs`) and a slot is free, issuewright looks up the open PR in the same repository that closes the issue (`Closes #N`) and targets the default branch. It starts a **reviewer session** `<repo>#<number>-review` on the PR's branch, pinned to the PR's current head commit. Reviews go before new claims.
 2. The reviewer is a fresh session with its own prompt ([`src/review_prompt.md`](src/review_prompt.md), or `review_prompt_template`) and `review_model`/`review_effort`. It acts as the review app, reads the issue, epic and diff, and runs the affected tests. It can't commit or push. It then gives one verdict, as a PR review and a label:
@@ -197,7 +197,7 @@ With `auto_merge = true` on a repository and a [review app](#the-review-app) ins
 4. A reviewer that ends without a verdict, and a merge that fails (the branch moved since the review, auto-merge isn't allowed in the repository, conflicts), become `dispatch:needs-input` with a comment. Nothing is merged. To review again, replace `dispatch:needs-input` with `dispatch:review`.
 
 Safeguards:
-- Sessions still can't merge (`gh pr merge` stays denied), and the session token never needs merge rights. Only issuewright merges, and only for a reviewer session it started itself, and only with the app's approving review of the reviewed commit. A `dispatch:approved` set by anyone else is removed when the review starts, and a label without the app's approval merges nothing.
+- Sessions still can't merge (`gh pr merge` stays denied), and the session token never needs merge rights. Only issuewright merges, and only for a reviewer session it started itself, and only with the app's approving review of the reviewed commit. A `dispatch:approved` set by anyone else is removed when the review starts, and a label without the app's approval merges nothing. [Without the app](#reviews-without-the-app), a marker in a review comment takes the approval's place, which is weaker.
 - The merge is pinned to the reviewed commit, so a push after the review makes it fail instead of merging unreviewed code.
 - `--auto` leaves the last word to GitHub: required checks and reviews in the branch protection still apply. Enable "Allow auto-merge" in the repository settings. Without required checks, an approved PR merges immediately.
 - `merge_method` (default `squash`) must be a method the repository's settings and every ruleset on the default branch allow. GitHub enables auto-merge with any method, but never merges with one a ruleset forbids. issuewright warns about a mismatch at start, and instead of enabling such an auto-merge it sets `dispatch:needs-input` with a comment.
@@ -207,11 +207,11 @@ Safeguards:
 
 A reviewer session takes a slot like any other session. It exits once it has set its verdict.
 
-At start, issuewright prints a warning for each `auto_merge` repository where this can't work as intended: no `[review_app]` configured or the app not installed there (reviews are disabled), the default branch requiring approvals while the app has only read access to Contents (its approval doesn't count), "Allow auto-merge" off (every merge fails), or no branch protection or ruleset on the default branch that requires status checks or reviews (an approved PR merges at once, without waiting for CI). Reviews start only in repositories the app was installed on when issuewright started.
+At start, issuewright prints a warning for each `auto_merge` repository where this can't work as intended: no `[review_app]` configured or the app not installed there (reviews are disabled, unless `review_without_app` is on), the default branch requiring approvals while the app has only read access to Contents (its approval doesn't count) or while `review_without_app` is on (it gives no approval), "Allow auto-merge" off (every merge fails), or no branch protection or ruleset on the default branch that requires status checks or reviews (an approved PR merges at once, without waiting for CI). Reviews start only in repositories the app was installed on when issuewright started, and in those with `review_without_app`.
 
 ### The review app
 
-GitHub doesn't count an approval from the PR's author, and sessions open PRs under your account. So reviewers act as a GitHub App, whose approval counts toward required reviews. Without `[review_app]`, reviews are disabled.
+GitHub doesn't count an approval from the PR's author, and sessions open PRs under your account. So reviewers act as a GitHub App, whose approval counts toward required reviews. Without `[review_app]`, reviews are disabled, except in repositories that [review without it](#reviews-without-the-app).
 
 The quick way:
 
@@ -244,6 +244,31 @@ private_key = "~/.config/issuewright/reviewer.pem"
 ```
 
 issuewright signs a short-lived JWT with the key and gives each reviewer session an installation token limited to that one repository. The token is valid for an hour, so a review that takes longer loses its GitHub access. issuewright itself keeps merging with its own token.
+
+### Reviews without the app
+
+If you don't want to create a GitHub App, and the repository's default branch doesn't require approving reviews, turn on the app-less mode for it:
+
+```toml
+[[repo]]
+name = "example/web"
+auto_merge = true
+review_without_app = true
+```
+
+The flow is the one above, with one difference: the reviewer session acts with the sessions' own token, and GitHub accepts neither an approval nor a change request from a PR's author. So the reviewer posts its verdict as a review comment whose first line is a marker, invisible on GitHub, that names the reviewed commit:
+
+```
+<!-- issuewright-review: approved <sha> -->
+```
+
+(`changes-requested` when it rejects the PR.) After `dispatch:approved`, issuewright merges only if the latest marker from the sessions' own account approves exactly the commit it had reviewed, and was posted on that commit. Markers from other accounts don't count. Without a matching marker it merges nothing and sets `dispatch:needs-input`.
+
+**This is weaker than the app.** issuewright can't prove that the verdict came from the reviewer session it started: every session holds the same token, so any of them could post the marker, the one that wrote the PR included. Those sessions can already push code under that token, so what you lose is a reliable quality gate, not a security boundary. Use the app wherever that matters.
+
+**Use the app where approvals are required.** The marker is not an approval to GitHub. If the default branch requires approving reviews, issuewright warns at start, and a PR its reviewer approved stays `dispatch:merging` until enough people approve it.
+
+`review_without_app` wins over a configured `[review_app]` in that repository. A `review_prompt_template` or `pr_review_prompt_template` of your own has to use the variables `{approve}` and `{request_changes}` (the commands that give the verdict) and should use `{review_as}` (whom the reviewer acts as), as the built-in ones do; issuewright warns at start if it doesn't.
 
 ## Slots
 

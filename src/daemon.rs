@@ -14,7 +14,10 @@ use chrono::{DateTime, Utc};
 
 use crate::app::ReviewApp;
 use crate::config::{Config, MergeMethod, RepoConfig};
-use crate::github::{Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot};
+use crate::github::{
+    Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot, latest_marker_approves,
+    latest_verdict_approves,
+};
 use crate::health::{self, Alarms, Backoff, Event};
 use crate::model::*;
 use crate::scheduler::{Capacity, Entry, History, Plan, Policy, Verdict, schedule};
@@ -41,10 +44,11 @@ pub struct Daemon {
     exe: PathBuf,
     log_path: PathBuf,
     stop: Arc<AtomicBool>,
-    /// The GitHub App reviewer sessions act as; reviews are off without it.
+    /// The GitHub App reviewer sessions act as. Without it, reviews are off
+    /// except in repositories with `review_without_app`.
     app: Option<ReviewApp>,
-    /// `auto_merge` repositories the app is installed on (lowercase), as of
-    /// the start. Only these get reviews.
+    /// `auto_merge` repositories the app is installed on, or that review
+    /// without it (lowercase), as of the start. Only these get reviews.
     review_repos: BTreeSet<String>,
     /// Epics seen closed, so later polls don't look them up again.
     closed_epics: BTreeSet<(String, u64)>,
@@ -821,16 +825,32 @@ impl Daemon {
     }
 
     /// The token a session of `kind` in `repo` gets: a reviewer acts as the
-    /// review app, so that its approval counts.
+    /// review app, so that its approval counts, unless the repository reviews
+    /// without it.
     fn token_for(&self, kind: Kind, repo: &RepoConfig) -> Result<String> {
         match kind {
-            Kind::Review => self
+            Kind::Review if !repo.review_without_app => self
                 .app
                 .as_ref()
                 .context("reviews need review_app")?
                 .token(&repo.name),
-            Kind::Implement | Kind::EpicCheck => self.session_token(),
+            Kind::Review | Kind::Implement | Kind::EpicCheck => self.session_token(),
         }
+    }
+
+    /// The login the reviews of `repo`'s reviewer sessions carry.
+    fn reviewer_login(&self, repo: &RepoConfig) -> Result<String> {
+        if repo.review_without_app {
+            return Gh::with_token(self.session_token()?)
+                .login()
+                .context("looking up the sessions' GitHub account");
+        }
+        // The app may be gone from the config since the review started; no
+        // login has spaces, so then no review counts.
+        Ok(self
+            .app
+            .as_ref()
+            .map_or_else(|| "the review app".into(), ReviewApp::bot_login))
     }
 
     /// The token the sessions get: `session.gh_token_command`, or issuewright's own.
@@ -1282,19 +1302,52 @@ impl Daemon {
     /// warns about those that won't merge automatically, or would merge
     /// without waiting for anything.
     fn check_auto_merge(&mut self) {
-        let repos: Vec<String> = self
+        let repos: Vec<RepoConfig> = self
             .cfg
             .repos
             .iter()
             .filter(|r| r.auto_merge)
-            .map(|r| r.name.clone())
+            .cloned()
             .collect();
-        for name in repos {
+        for repo in repos {
+            let name = repo.name.clone();
             let warn =
                 |msg: String| self.log(&format!("warning: {name} has auto_merge, but {msg}"));
             let reviews = match &self.app {
+                _ if repo.review_without_app => {
+                    for (key, t) in [
+                        (
+                            "review_prompt_template",
+                            session::load_template(&self.cfg, Kind::Review),
+                        ),
+                        (
+                            "pr_review_prompt_template",
+                            session::load_pr_review_template(&self.cfg),
+                        ),
+                    ] {
+                        if t.is_ok_and(|t| !session::works_without_app(&t)) {
+                            warn(format!(
+                                "{key} doesn't use {{approve}} and {{request_changes}}, so with review_without_app its \
+                                 reviewers don't learn how to give a verdict"
+                            ));
+                        }
+                    }
+                    match self.reviewer_login(&repo) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            warn(format!(
+                                "review_without_app can't tell whose reviews count, so reviews are disabled there: {e:#}"
+                            ));
+                            false
+                        }
+                    }
+                }
                 None => {
-                    warn("no [review_app] is configured, so reviews are disabled and nothing merges automatically".into());
+                    warn(
+                        "no [review_app] is configured, so reviews are disabled and nothing merges automatically \
+                         (review_without_app = true reviews without one)"
+                            .into(),
+                    );
                     false
                 }
                 Some(app) => match app.installation(&name) {
@@ -1316,15 +1369,14 @@ impl Daemon {
             };
             match self.gh.merge_gates(&name) {
                 Ok(g) => {
-                    let method = self
-                        .cfg
-                        .repo(&name)
-                        .map(|r| r.merge_method)
-                        .unwrap_or_default();
-                    for msg in gate_warnings(&g, method) {
+                    for msg in gate_warnings(&g, repo.merge_method) {
                         warn(msg);
                     }
-                    if let Some(app) = &self.app
+                    if repo.review_without_app {
+                        if let Some(msg) = no_app_approval_warning(&g) {
+                            warn(msg);
+                        }
+                    } else if let Some(app) = &self.app
                         && let Some(msg) = app_approval_warning(&g, &app.slug, &app.contents)
                     {
                         warn(msg);
@@ -1608,6 +1660,7 @@ impl Daemon {
                         branch,
                         review,
                         epic: session::epic_text(snap, issue.parent.as_ref()),
+                        without_app: repo.review_without_app,
                     },
                 )
             });
@@ -1675,6 +1728,7 @@ impl Daemon {
                         title: &p.status.title,
                         branch,
                         review,
+                        without_app: repo.review_without_app,
                     },
                 )
             });
@@ -1693,7 +1747,7 @@ impl Daemon {
         pr: &PullRequest,
         prompt: impl FnOnce(&str, &ReviewedPr) -> String,
     ) -> Result<()> {
-        let app_token = self.token_for(Kind::Review, repo)?;
+        let token = self.token_for(Kind::Review, repo)?;
         let index = self.free_slot(repo)?;
         let (slot, reset) = self.prepare_slot(repo, index, &pr.head_ref, false)?;
         let name = format!("{}-review", subject.r.short());
@@ -1716,7 +1770,7 @@ impl Daemon {
                 kind: Kind::Review,
                 name: &name,
                 prompt: &prompt,
-                gh_token: &app_token,
+                gh_token: &token,
                 branch: &reset.branch,
                 start: session::Start::New(&session_id),
             },
@@ -2311,25 +2365,34 @@ impl Daemon {
         };
         let repo = self.cfg.repo(&lock.repo).context("repo not configured")?;
         // The label alone isn't enough: anyone with the session token can set
-        // it. The app's approving review of exactly this commit is.
-        let bot = self
-            .app
-            .as_ref()
-            .map(ReviewApp::bot_login)
-            .unwrap_or_default();
-        if !self.gh.approved_at(&rv.pr, &bot, &rv.head_sha)? {
+        // it. The app's approving review of exactly this commit is, or without
+        // the app a review comment whose marker approves it.
+        let login = self.reviewer_login(repo)?;
+        let reviews = self.gh.reviews(&rv.pr)?;
+        let (approved, missing) = if repo.review_without_app {
+            (
+                latest_marker_approves(&reviews, &login, &rv.head_sha),
+                "review comment with an approving marker",
+            )
+        } else {
+            (
+                latest_verdict_approves(&reviews, &login, &rv.head_sha),
+                "approving review",
+            )
+        };
+        if !approved {
             self.gh
                 .edit_labels(subject, &[NEEDS_INPUT], &[APPROVED, REVIEW])?;
             self.gh.comment(
                 subject,
                 &format!(
-                    "`{APPROVED}` is set, but `{bot}` has no approving review of {} at `{}`, so issuewright didn't merge. \
+                    "`{APPROVED}` is set, but `{login}` has no {missing} of {} at `{}`, so issuewright didn't merge. \
                      Replace `{NEEDS_INPUT}` with `{REVIEW}` for a fresh review.",
                     rv.pr, rv.head_sha
                 ),
             )?;
             self.log(&format!(
-                "{}: approved label without {bot}'s approval, not merged",
+                "{}: approved label without {login}'s approval, not merged",
                 lock.name
             ));
             return Ok(());
@@ -2449,6 +2512,17 @@ pub fn app_approval_warning(g: &MergeGates, slug: &str, contents: &str) -> Optio
         format!(
             "{} requires {} approving review(s) and the review app ({slug}) has Contents: {contents}, so GitHub \
              doesn't count its approval and approved PRs never merge; give the app Contents: Read and write",
+            g.default_branch, g.required_reviews
+        )
+    })
+}
+
+/// Without the review app, no approval ever comes from issuewright.
+fn no_app_approval_warning(g: &MergeGates) -> Option<String> {
+    (g.required_reviews > 0).then(|| {
+        format!(
+            "{} requires {} approving review(s), which review_without_app can't give, so a PR its reviewer approved \
+             never merges until people approve it too; use [review_app] there",
             g.default_branch, g.required_reviews
         )
     })
@@ -3066,6 +3140,20 @@ mod tests {
         );
         assert!(app_approval_warning(&g(1), "rev", "write").is_none());
         assert!(app_approval_warning(&g(0), "rev", "read").is_none());
+    }
+
+    #[test]
+    fn warns_when_reviews_without_the_app_meet_required_approvals() {
+        let g = |reviews: u64| MergeGates {
+            default_branch: "main".into(),
+            required_reviews: reviews,
+            ..Default::default()
+        };
+        assert!(
+            no_app_approval_warning(&g(2))
+                .is_some_and(|w| w.contains("main requires 2 approving review(s)"))
+        );
+        assert!(no_app_approval_warning(&g(0)).is_none());
     }
 
     #[test]
