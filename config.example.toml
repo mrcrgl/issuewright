@@ -66,7 +66,8 @@ CLAUDE_CODE_SUBAGENT_MODEL = "sonnet"
 # allowUnsandboxedCommands = true
 
 # The GitHub App reviewer sessions act as, so their approval counts (the PR's
-# author can't approve it). Without it, auto_merge reviews are disabled.
+# author can't approve it). Without it, auto_merge reviews are disabled,
+# except in repositories with review_without_app.
 # [review_app]
 # app_id = 123456
 # private_key = "~/.config/issuewright/reviewer.pem"
@@ -82,6 +83,9 @@ deny = ["Bash(./deploy.sh *)"]
 # A reviewer session reviews each finished PR; issuewright hands an approved one to
 # GitHub's auto-merge (gh pr merge --auto). Off by default.
 auto_merge = true
+# Review without [review_app]: the verdict is a marker in a review comment, which any
+# session could post, and which GitHub doesn't count as an approval. See the README.
+# review_without_app = true
 # merge_method = "squash"      # or "merge", "rebase"
 # No new claims while this many issues wait for CI (dispatch:ci); CI fixes and
 # reviews still start. Unlimited by default.

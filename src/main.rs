@@ -15,6 +15,7 @@ mod scheduler;
 mod session;
 mod setup_app;
 mod signing;
+mod slot_health;
 mod slots;
 mod state;
 mod stats;
@@ -327,6 +328,7 @@ fn status(cfg: &Config, tree: bool) -> Result<()> {
     let state = State::open(cfg.state_dir())?;
     let st = state.status()?;
     let locks = state.locks()?;
+    let unhealthy = state.unhealthy_slots()?;
     match st.last_poll {
         Some(t) => println!(
             "Last poll: {} ({})",
@@ -352,7 +354,17 @@ fn status(cfg: &Config, tree: bool) -> Result<()> {
                 .iter()
                 .find(|l| l.repo.eq_ignore_ascii_case(&r.name) && l.slot == i)
             {
-                None => println!("  {} {i}: free", r.short()),
+                None => match slot_health::find(&unhealthy, &r.name, i) {
+                    None => println!("  {} {i}: free", r.short()),
+                    Some(u) => println!(
+                        "  {} {i}: unhealthy since {}, failed {} times, next check at {}: {}",
+                        r.short(),
+                        u.since.format("%Y-%m-%d %H:%M UTC"),
+                        u.failures,
+                        u.next_check().format("%H:%M UTC"),
+                        u.error
+                    ),
+                },
                 Some(l) => {
                     let alive = match (&l.tmux_window, &windows) {
                         (Some(w), Some(ws)) => {

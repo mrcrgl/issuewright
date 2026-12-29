@@ -47,12 +47,14 @@ issuewright watch                                          # live screen: sessio
 | `dispatch:running` | issuewright, when it claims the issue or starts an epic check | A session is working on it |
 | `dispatch:needs-input` | the session, or issuewright when a session ends without an end label | Waiting for you; the latest comment says why |
 | `dispatch:ci` | the session | PR pushed; the session exited and issuewright waits for the PR's checks |
-| `dispatch:review` | issuewright, once CI is green | PR open with green checks, ready for review |
+| `dispatch:review` | issuewright, once CI is green | PR open with green checks and no conflict with the default branch, ready for review |
 | `dispatch:changes-requested` | the reviewer session (`auto_merge`) | The reviewer requested changes the PR's author can make; issuewright resumes the session that wrote the PR |
 | `dispatch:approved` | the reviewer session (`auto_merge`) | The reviewer approved the PR |
 | `dispatch:merging` | issuewright (`auto_merge`) | issuewright enabled auto-merge on the approved PR, which waits for its checks; if the PR conflicts, issuewright resumes its session to rebase |
 
 When issuewright claims an issue, it swaps `dispatch:ready` for `dispatch:running` and comments with the slot, branch and session name. To release an issue again after `dispatch:needs-input`, answer in the issue and set `dispatch:ready`. The next session reads the comments; if the branch was already pushed, it continues from that branch.
+
+issuewright also labels every open issue with sub-issues `epic` in the configured repositories, so you can find epics by label. It finds new ones within ten minutes, or at the next poll once a sub-issue carries a `dispatch:*` label. The label is only a marker. `type:epic` is yours: it keeps an issue from being implemented even before its sub-issues are linked.
 
 ## Scheduling
 
@@ -77,9 +79,10 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 - today's numbers from the log: sessions started, PRs handed to CI, CI failures, approvals, closed issues, and handbacks to you. Next to them is a sparkline of busy slots over the last day, one character per half hour;
 - **1 Sessions:** the running sessions, those waiting for your answer first, then the oldest. A session waiting for you shows "asks you" with how long, and when issuewright will move its question to GitHub. The free slots share one line at the end, so the running sessions always fit;
 - **2 Pipeline:** the work in flight, closest to merged first (`merging`, `approved`, `changes-requested`, `review`, `ci`, `running`), each with how long ago issuewright's log last said something about it, so what sits still stands out. `review (you)` marks a PR in a repository without `auto_merge`, which waits for you. The title counts each stage;
-- **3 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there). `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `frees N` counts the ready issues waiting on it;
+- **3 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there). `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
+- **4 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics don't show up in the pipeline;
 - **Events:** the last lines of issuewright's log, in local time;
-- **4 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
+- **5 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
 
 `issuewright status --tree` prints the chains of blockers as trees. Each tree starts at the issue a chain ends at and lists the issues waiting on it, directly or through others. `+#12` names an issue's other open blockers, and "also held by" names other ends it waits on. The trees whose end won't move until you act come first; these ends are the `unblock` items of **Needs you**:
 
@@ -89,7 +92,8 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 | closed as not planned | It never counts as done. Remove the dependency. |
 | can't be looked up | Wrong reference, or a repository the token can't read. |
 | `dispatch:needs-input` | Waits for your answer. |
-| `status:blocked`, or ready but skipped | Parked, or excluded by the scheduler (an epic, another `dispatch:*` label). |
+| `status:blocked`, or ready but skipped | Parked, or excluded by the scheduler (another `dispatch:*` label). |
+| epic | None of its open sub-issues is released or in flight: release or answer them. While one is, the epic moves on its own. |
 | deadlock | Ready issues that wait on each other, directly or through others. Remove one of the dependencies. |
 
 Below them are the trees whose end moves on its own: a session or GitHub works on it, or it's ready and starts at the next free slot. Then come the ready issues that nothing holds back. Plain `issuewright status` lists the stuck ends only.
@@ -98,8 +102,8 @@ Keys:
 
 | Key | What it does |
 |---|---|
-| `Tab`, `Shift+Tab`, `1`–`3` | Pick a pane. |
-| `4` | The Stats tab; `Esc`, `Tab` or `1`–`3` go back. |
+| `Tab`, `Shift+Tab`, `1`–`4` | Pick a pane. |
+| `5` | The Stats tab; `Esc`, `Tab` or `1`–`4` go back. |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move the selection over the pane's issues. |
 | `Enter` | Switch your tmux client to the selected issue's session window. `watch` must run inside tmux. Come back with the tmux prefix and `L`. |
 | `o` | Open the issue or PR on GitHub. |
@@ -127,7 +131,7 @@ The summary adds p90s, the share of PRs with a red CI round, the share of implem
 
 ## Splitting and closing epics
 
-**Splitting.** A session that finds its issue too big for one PR doesn't start it. It decides on parts (each with a goal, acceptance criteria and its dependencies on earlier parts), creates them as sub-issues of the issue, in order, and comments why it split it this way. It doesn't ask you first, because a split can be undone (see [Questions](#questions)). Each part gets the issue's labels (priority, type, area, ...) except `dispatch:*` and `type:epic`, plus `dispatch:ready`. The session then removes `dispatch:running` from the issue. issuewright sees an issue with open sub-issues and no `dispatch:running`, closes the session's window at once, and from the next poll on schedules the parts like any epic's sub-issues. The original issue is now their parent and is never claimed itself.
+**Splitting.** A session that finds its issue too big for one PR doesn't start it. It decides on parts (each with a goal, acceptance criteria and its dependencies on earlier parts), creates them as sub-issues of the issue, in order, and comments why it split it this way. It doesn't ask you first, because a split can be undone (see [Questions](#questions)). Each part gets the issue's labels (priority, type, area, ...) except `dispatch:*`, `type:epic` and `epic`, plus `dispatch:ready`. The session then removes `dispatch:running` from the issue. issuewright sees an issue with open sub-issues and no `dispatch:running`, closes the session's window at once, and from the next poll on schedules the parts like any epic's sub-issues. The original issue is now their parent and is never claimed itself.
 
 **Closing an epic.** When all sub-issues of an epic are closed, issuewright starts an epic-check session `<repo>#<number>-epic` (with `check_epics`, on by default). It covers epics that issuewright scheduled sub-issues of, and epics carrying a `dispatch:*` label. The session runs on the current default branch and can't commit or push. It checks each acceptance criterion of the epic against the merged code, PRs and sub-issues, and ticks the met checkboxes in the epic's body.
 - All met: it comments the evidence and closes the epic.
@@ -178,7 +182,7 @@ What the session found, the trade-offs, links.
 
 The first option is always the recommended one, and the words are in the issue's language. The session then pushes its work, sets `dispatch:needs-input` and exits, which frees the slot. The rules and the form are in [`src/questions.md`](src/questions.md), which issuewright appends to the system prompt of every session, also with templates of your own.
 
-Answer in a comment and set `dispatch:ready`. The next claim resumes that conversation instead of starting a fresh one: in its old slot if that one is free, otherwise in another one with the transcript copied. It starts on the branch it pushed, with a message to read the answer and carry on ([`src/answered_prompt.md`](src/answered_prompt.md)). The claim comment says so. After 7 days, or without the transcript, a fresh session starts as usual. For reviewer and epic-check sessions, a later release starts them afresh.
+Answer in a comment and set `dispatch:ready`. The next claim resumes that conversation instead of starting a fresh one: in its old slot if that one is free and healthy, otherwise in another one with the transcript copied. It starts on the branch it pushed, with a message to read the answer and carry on ([`src/answered_prompt.md`](src/answered_prompt.md)). The claim comment says so. After 7 days, or without the transcript, a fresh session starts as usual. For reviewer and epic-check sessions, a later release starts them afresh.
 
 ### Sessions that wait in the terminal
 
@@ -191,8 +195,9 @@ When nobody answers within `question_timeout_secs` (default 900; 0 waits forever
 A session doesn't wait for CI. Once it has pushed and opened the PR, it sets `dispatch:ci` and exits, so its slot goes to other work while the checks run. issuewright starts every session with a known `--session-id` and remembers the last implementing session of each issue (`state/ci.json`). At every poll it reads the check rollup of each `dispatch:ci` issue's PR head commit:
 
 - **Running:** nothing happens until the next poll.
-- **Green:** issuewright comments and swaps `dispatch:ci` for `dispatch:review`, and the review starts as usual. A PR that reports no checks at all for 3 minutes counts as green: the repository has no CI.
-- **Red:** once the repository has a free slot, issuewright resumes the same conversation (`claude --resume <id>`) on the PR's branch, with the failed checks and their links as its first message, and sets `dispatch:running`. It prefers the session's old slot; if that one is busy, it copies the transcript into a free slot's project directory and tells the session about the new directory. The session fixes the failure, pushes, and sets `dispatch:ci` again. After three red rounds, or for a failure it didn't cause, it asks you instead (see [Questions](#questions)).
+- **Green:** issuewright asks GitHub whether the PR conflicts with the default branch. If not, it comments and swaps `dispatch:ci` for `dispatch:review`, and the review starts as usual. If it does, a review would be wasted, since the rebased commit needs another one: once the repository has a free slot, issuewright resumes the session that wrote the PR to rebase it first ([`src/rebase_prompt.md`](src/rebase_prompt.md)), and CI runs again. While GitHub is still computing the answer, issuewright waits for the next poll. A PR that reports no checks at all for 3 minutes counts as green: the repository has no CI.
+- **Red:** once the repository has a free slot, issuewright resumes the same conversation (`claude --resume <id>`) on the PR's branch, with the failed checks and their links as its first message, and sets `dispatch:running`. It prefers the session's old slot; if that one is busy or unhealthy, it copies the transcript into a free slot's project directory and tells the session about the new directory. The session fixes the failure, pushes, and sets `dispatch:ci` again. After three red rounds, or for a failure it didn't cause, it asks you instead (see [Questions](#questions)).
+- **Red, already handled:** issuewright resumes a session once per failure, that is, per head commit and set of failed checks. A session that re-ran a flaky job hands the PR back on the same commit, which stays red until the re-run registers; issuewright then waits for the result. A re-run that fails again, another failed check or a new commit resumes the session again. When the handled failure stays for 15 minutes with no check running, issuewright sets `dispatch:needs-input` and comments why.
 
 CI fixes go before reviews and new claims. If there is no session to resume (it started before issuewright recorded session ids, or its transcript is gone), or no open PR closes the issue, issuewright sets `dispatch:needs-input` and comments why.
 
@@ -204,9 +209,9 @@ The first session in a new slot stops at Claude Code's "trust this folder" promp
 
 ## Review and merge
 
-With `auto_merge = true` on a repository and a [review app](#the-review-app) installed on it, a `dispatch:review` issue doesn't wait for you:
+With `auto_merge = true` on a repository and a [review app](#the-review-app) installed on it (or [`review_without_app`](#reviews-without-the-app)), a `dispatch:review` issue doesn't wait for you:
 
-1. Once the issue's own session is gone (it exited, or was closed by you or by `close_done_after_secs`) and a slot is free, issuewright looks up the open PR in the same repository that closes the issue (`Closes #N`) and targets the default branch. It starts a **reviewer session** `<repo>#<number>-review` on the PR's branch, pinned to the PR's current head commit. Reviews go before new claims.
+1. Once the issue's own session is gone (it exited, or was closed by you or by `close_done_after_secs`) and a slot is free, issuewright looks up the open PR in the same repository that closes the issue (`Closes #N`) and targets the default branch. It starts a **reviewer session** `<repo>#<number>-review` on the PR's branch, pinned to the PR's current head commit. Right before that, it checks again whether the PR conflicts with the default branch, which may have moved since CI turned green. If it does, no reviewer starts, and issuewright resumes the session that wrote the PR to rebase it (without one, or for a PR that closes no issue, it sets `dispatch:needs-input` and comments). Reviews go before new claims.
 2. The reviewer is a fresh session with its own prompt ([`src/review_prompt.md`](src/review_prompt.md), or `review_prompt_template`) and `review_model`/`review_effort`. It acts as the review app, reads the issue, epic and diff, and runs the affected tests. It can't commit or push. It then gives one verdict, as a PR review and a label:
    - an approving review plus `dispatch:approved`: issuewright checks that the app's latest review approves exactly the reviewed commit, then runs `gh pr merge --auto --<merge_method> --match-head-commit <sha>` **with its own token**, swaps the labels for `dispatch:merging` and comments. GitHub merges once the branch protection rules pass (at once if there are none), and the merge closes the issue. GitHub refuses auto-merge on a PR that can merge already (its checks passed before the verdict, the usual case); issuewright then merges it directly, still with `--match-head-commit`, removes `dispatch:approved` and `dispatch:review` without setting `dispatch:merging`, and says so in the comment.
    - a review requesting changes plus `dispatch:changes-requested` (with `dispatch:review` removed), and a comment on what has to change, when the PR's author can fix every finding without a decision from you. Once the repository has a free slot, issuewright resumes the session that wrote the PR, as it does when CI fails, with a brief to address the review ([`src/changes_requested_prompt.md`](src/changes_requested_prompt.md)), and sets `dispatch:running`. The session fixes the findings (or explains on the issue why one is wrong), pushes and sets `dispatch:ci`; CI and a fresh review follow. After three such rounds without approval, or without a session to resume, issuewright sets `dispatch:needs-input` instead and comments. The count starts over once the issue went to you.
@@ -216,7 +221,7 @@ With `auto_merge = true` on a repository and a [review app](#the-review-app) ins
 4. A reviewer that ends without a verdict, and a merge that fails (the branch moved since the review, auto-merge isn't allowed in the repository, conflicts), become `dispatch:needs-input` with a comment. Nothing is merged. To review again, replace `dispatch:needs-input` with `dispatch:review`.
 
 Safeguards:
-- Sessions still can't merge (`gh pr merge` stays denied), and the session token never needs merge rights. Only issuewright merges, and only for a reviewer session it started itself, and only with the app's approving review of the reviewed commit. A `dispatch:approved` set by anyone else is removed when the review starts, and a label without the app's approval merges nothing.
+- Sessions still can't merge (`gh pr merge` stays denied), and the session token never needs merge rights. Only issuewright merges, and only for a reviewer session it started itself, and only with the app's approving review of the reviewed commit. A `dispatch:approved` set by anyone else is removed when the review starts, and a label without the app's approval merges nothing. [Without the app](#reviews-without-the-app), a marker in a review comment takes the approval's place, which is weaker.
 - The merge is pinned to the reviewed commit, so a push after the review makes it fail instead of merging unreviewed code.
 - `--auto` leaves the last word to GitHub: required checks and reviews in the branch protection still apply. Enable "Allow auto-merge" in the repository settings. Without required checks, an approved PR merges immediately.
 - `merge_method` (default `squash`) must be a method the repository's settings and every ruleset on the default branch allow. GitHub enables auto-merge with any method, but never merges with one a ruleset forbids. issuewright warns about a mismatch at start, and instead of enabling such an auto-merge it sets `dispatch:needs-input` with a comment.
@@ -226,11 +231,11 @@ Safeguards:
 
 A reviewer session takes a slot like any other session. It exits once it has set its verdict.
 
-At start, issuewright prints a warning for each `auto_merge` repository where this can't work as intended: no `[review_app]` configured or the app not installed there (reviews are disabled), the default branch requiring approvals while the app has only read access to Contents (its approval doesn't count), "Allow auto-merge" off (every merge fails), or no branch protection or ruleset on the default branch that requires status checks or reviews (an approved PR merges at once, without waiting for CI). Reviews start only in repositories the app was installed on when issuewright started.
+At start, issuewright prints a warning for each `auto_merge` repository where this can't work as intended: no `[review_app]` configured or the app not installed there (reviews are disabled, unless `review_without_app` is on), the default branch requiring approvals while the app has only read access to Contents (its approval doesn't count) or while `review_without_app` is on (it gives no approval), "Allow auto-merge" off (every merge fails), or no branch protection or ruleset on the default branch that requires status checks or reviews (an approved PR merges at once, without waiting for CI). Reviews start only in repositories the app was installed on when issuewright started, and in those with `review_without_app`.
 
 ### The review app
 
-GitHub doesn't count an approval from the PR's author, and sessions open PRs under your account. So reviewers act as a GitHub App, whose approval counts toward required reviews. Without `[review_app]`, reviews are disabled.
+GitHub doesn't count an approval from the PR's author, and sessions open PRs under your account. So reviewers act as a GitHub App, whose approval counts toward required reviews. Without `[review_app]`, reviews are disabled, except in repositories that [review without it](#reviews-without-the-app).
 
 The quick way:
 
@@ -264,11 +269,37 @@ private_key = "~/.config/issuewright/reviewer.pem"
 
 issuewright signs a short-lived JWT with the key and gives each reviewer session an installation token limited to that one repository. The token is valid for an hour, so a review that takes longer loses its GitHub access. issuewright itself keeps merging with its own token.
 
+### Reviews without the app
+
+If you don't want to create a GitHub App, and the repository's default branch doesn't require approving reviews, turn on the app-less mode for it:
+
+```toml
+[[repo]]
+name = "example/web"
+auto_merge = true
+review_without_app = true
+```
+
+The flow is the one above, with one difference: the reviewer session acts with the sessions' own token, and GitHub accepts neither an approval nor a change request from a PR's author. So the reviewer posts its verdict as a review comment whose first line is a marker, invisible on GitHub, that names the reviewed commit:
+
+```
+<!-- issuewright-review: approved <sha> -->
+```
+
+(`changes-requested` when it rejects the PR.) After `dispatch:approved`, issuewright merges only if the latest marker from the sessions' own account approves exactly the commit it had reviewed, and was posted on that commit. Markers from other accounts don't count. Without a matching marker it merges nothing and sets `dispatch:needs-input`.
+
+**This is weaker than the app.** issuewright can't prove that the verdict came from the reviewer session it started: every session holds the same token, so any of them could post the marker, the one that wrote the PR included. Those sessions can already push code under that token, so what you lose is a reliable quality gate, not a security boundary. Use the app wherever that matters.
+
+**Use the app where approvals are required.** The marker is not an approval to GitHub. If the default branch requires approving reviews, issuewright warns at start, and a PR its reviewer approved stays `dispatch:merging` until enough people approve it.
+
+`review_without_app` wins over a configured `[review_app]` in that repository. A `review_prompt_template` or `pr_review_prompt_template` of your own has to use the variables `{approve}` and `{request_changes}` (the commands that give the verdict) and should use `{review_as}` (whom the reviewer acts as), as the built-in ones do; issuewright warns at start if it doesn't.
+
 ## Slots
 
 Each repository has `slots` persistent git worktrees under `<home>/slots/<repo>/<i>`, created from one `--no-checkout` clone (`.base`). On each claim, issuewright resets the slot:
 
 - remove git lock files left behind: any in the slot's own `.git/worktrees/<i>/` (a git command killed with its session leaves `HEAD.lock` there), those in the shared `.git` older than 10 minutes, and the read-only `config.lock` a session's sandbox leaves. Each one would fail the next git command with "File exists".
+- end a rebase, merge, cherry-pick, revert or `git am` a session left unfinished in the slot, which would fail the switch to the next branch. What was uncommitted in it is lost.
 - `git fetch`
 - detach any other idle slot that still has the branch checked out (git allows a branch in one worktree at a time), so an issue claimed again, or its review, can land in a different slot. A slot whose session is still running keeps it, and the claim waits.
 - `git switch -C <branch> origin/<default branch>` (or `origin/<branch>` if the branch was already pushed). A branch whose remote tip is the head of an already merged PR isn't continued: after a squash merge it would build on old code and its push would be rejected. The work then starts from the default branch on `<branch>-2` (`-3`, ...).
@@ -364,7 +395,8 @@ State lives in `<home>/state`:
 - `history.json`, recording when issuewright first claimed a sub-issue of each epic;
 - the one-time comments already posted;
 - `status.json` with the last plan;
-- `ci.json`: the last implementing session of each issue, to resume it when CI fails, and when issuewright first saw each `dispatch:ci` PR's head commit.
+- `unhealthy_slots.json`: the slots set aside because preparing them failed, with the error;
+- `ci.json`: the last implementing session of each issue, to resume it when CI fails, when issuewright first saw each `dispatch:ci` PR's head commit, and the CI failure it last resumed each session for.
 
 A slot's temp directory (`tmp-<i>`) is emptied before each session. Read-only directories, such as Go's module cache, are made writable first. Files issuewright can't remove at all, such as a socket directory a container's user owns, move to `slots/<repo>/.trash/`, and issuewright retries at every reset; remove what stays there as root.
 
@@ -373,6 +405,8 @@ A slot's temp directory (`tmp-<i>`) is emptied before each session. Read-only di
 issuewright logs every error, and some come back poll after poll: a slot it can't clear, a full disk, a broken token. When an error of the same kind (numbers and commit hashes don't count, so the same failure for different issues is one kind) shows up in `alarm_after_polls` consecutive polls (3 by default), issuewright raises an alarm. It logs `alarm: failing for 3 min (12 like it): …`, runs `alarm_command` (by default a 15-second tmux message), and shows the alarm in red in `issuewright watch` and `issuewright status`. When the error stops, it logs `alarm cleared` and runs `alarm_command` again. `{message}` in the command is the text with quotes removed, and `ISSUEWRIGHT_ALARM` holds it as is, so a command can send it on, for example to your phone.
 
 An issue whose session fails to start, or whose CI or merge check fails, isn't retried every poll. The first retry is the next poll, because most such failures are gone by then, then after 2, 4, 8 and at most 30 minutes. Meanwhile it shows as "failed N times, next try at HH:MM", and the slot goes to the next issue.
+
+A slot that can't be prepared, such as one with a damaged worktree, is set aside, and the same attempt goes on in the repository's next free slot. issuewright tells such a slot from a branch git refuses by preparing the slot once more on the default branch: if that works, the slot stays in use and the failure counts for the issue. It checks a slot it set aside again after 1, 2, 4, 8 and then every 10 minutes, logs one line per failed check, and uses the slot again once a check succeeds. Until then `issuewright status` and `issuewright watch` show the slot as unhealthy with its last error, and it raises an alarm like any error that lasts. While all slots of a repository are taken or set aside, its issues wait with "no free slot".
 
 New sessions (claims, reviews, CI fixes, rebases, epic checks; for load, all but `priority:P0` claims) wait while the disk of `home`, or of a path in `disk_paths`, has less than `min_free_disk_gb` free (10 by default), or while the five-minute load average is above `max_load` (off by default). Running sessions go on. issuewright logs when the hold starts and ends, the plan shows it as the wait reason, and a hold that lasts raises an alarm too.
 

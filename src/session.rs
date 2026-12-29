@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config::{Config, RepoConfig, expand_home, home_dir};
+use crate::github::{Verdict, review_marker};
 use crate::model::{IssueRef, Snapshot};
 use crate::slots::Slot;
 use crate::state::{Kind, Mode, ReviewedPr};
@@ -238,16 +239,16 @@ pub fn render_ci_failed_prompt(v: &CiFailedVars) -> String {
         .replace("{moved_note}", &moved_note(v.moved_from))
 }
 
-/// Variables of the message that resumes a session to rebase its approved
-/// PR, which conflicts with the default branch.
+/// Variables of the message that resumes a session to rebase its PR,
+/// which conflicts with the default branch.
 pub struct RebaseVars<'a> {
     pub repo: &'a str,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
     pub default_branch: &'a str,
-    /// Whether the PR was approved (`dispatch:merging`), rather than
-    /// waiting for CI that GitHub never ran because of the conflict.
+    /// Whether the PR was approved (`dispatch:merging`), rather than still
+    /// waiting for its review.
     pub approved: bool,
     pub dir: &'a Path,
     pub branch: &'a str,
@@ -259,8 +260,8 @@ pub fn render_rebase_prompt(v: &RebaseVars) -> String {
         "{pr} was approved at `{head_sha}`, but it conflicts with `{default_branch}`, so it can't merge. \
          issuewright turned its auto-merge off, so nothing merges before the rebased PR is reviewed again."
     } else {
-        "{pr} at `{head_sha}` conflicts with `{default_branch}`. GitHub runs no CI on a pull request that \
-         can't merge, so it has no checks and can't be reviewed until it's rebased."
+        "{pr} at `{head_sha}` conflicts with `{default_branch}`, so it can't merge. The review \
+         starts once the PR is rebased and CI is green on the rebased commit."
     };
     REBASE_PROMPT
         .replace("{situation}", situation)
@@ -375,10 +376,51 @@ pub struct ReviewVars<'a> {
     pub branch: &'a str,
     pub review: &'a ReviewedPr,
     pub epic: String,
+    /// `review_without_app`.
+    pub without_app: bool,
+}
+
+/// Fills in how a reviewer gives its verdict: with GitHub's approve and
+/// request changes as the review app, or as a comment with a marker without
+/// it. The texts hold variables of their own, so this runs first.
+fn render_verdicts(template: &str, without_app: bool) -> String {
+    let (review_as, approve, request_changes) = if without_app {
+        let cmd = |v: Verdict| {
+            format!(
+                "`gh pr review {{pr_number}} --repo {{repo}} --comment --body-file -` (the body's first line is exactly \
+                 `{}`, which GitHub doesn't show; your text follows below it)",
+                review_marker(v, "{head_sha}")
+            )
+        };
+        (
+            "You act under the account the sessions open PRs with, and GitHub accepts neither an approval nor a \
+             change request from a PR's author. So your review is a review comment, and its first line tells \
+             issuewright the verdict.",
+            cmd(Verdict::Approved),
+            cmd(Verdict::ChangesRequested),
+        )
+    } else {
+        (
+            "You act as the review app, not as the PR's author, so your review counts toward the repository's \
+             required approvals.",
+            "`gh pr review {pr_number} --repo {repo} --approve --body-file -`".to_string(),
+            "`gh pr review {pr_number} --repo {repo} --request-changes --body-file -`".to_string(),
+        )
+    };
+    template
+        .replace("{review_as}", review_as)
+        .replace("{approve}", &approve)
+        .replace("{request_changes}", &request_changes)
+}
+
+/// Whether a reviewer prompt template works with `review_without_app`: it
+/// leaves the approving command to [`render_verdicts`].
+pub fn works_without_app(template: &str) -> bool {
+    template.contains("{approve}") && template.contains("{request_changes}")
 }
 
 pub fn render_review_prompt(template: &str, v: &ReviewVars) -> String {
-    template
+    render_verdicts(template, v.without_app)
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{title}", v.title)
@@ -396,10 +438,12 @@ pub struct PrReviewVars<'a> {
     pub title: &'a str,
     pub branch: &'a str,
     pub review: &'a ReviewedPr,
+    /// `review_without_app`.
+    pub without_app: bool,
 }
 
 pub fn render_pr_review_prompt(template: &str, v: &PrReviewVars) -> String {
-    template
+    render_verdicts(template, v.without_app)
         .replace("{repo}", v.repo)
         .replace("{title}", v.title)
         .replace("{branch}", v.branch)
@@ -1222,8 +1266,12 @@ deny = ["Bash(rm -rf *)"]
                 branch: "fix/7-fix-it",
                 review: &review,
                 epic: "none".into(),
+                without_app: false,
             },
         );
+        assert!(p.contains("gh pr review 9 --repo acme/app --approve --body-file -"));
+        assert!(p.contains("gh pr review 9 --repo acme/app --request-changes --body-file -"));
+        assert!(!p.contains("issuewright-review:"));
         assert!(p.contains("pull request acme/app#9 for issue acme/app#7: Fix it"));
         assert!(p.contains("gh pr diff 9 --repo acme/app"));
         assert!(p.contains("`abc123`"));
@@ -1236,9 +1284,53 @@ deny = ["Bash(rm -rf *)"]
             "{pr_number}",
             "{head_sha}",
             "{epic}",
+            "{review_as}",
+            "{approve}",
+            "{request_changes}",
         ] {
             assert!(!p.contains(var), "{var} not rendered");
         }
+    }
+
+    #[test]
+    fn without_the_app_a_reviewer_posts_markers() {
+        let review = ReviewedPr {
+            pr: IssueRef::new("acme/app", 9),
+            head_sha: "abc123".into(),
+        };
+        let issue = render_review_prompt(
+            DEFAULT_REVIEW_PROMPT,
+            &ReviewVars {
+                repo: "acme/app",
+                number: 7,
+                title: "Fix it",
+                branch: "fix/7-fix-it",
+                review: &review,
+                epic: "none".into(),
+                without_app: true,
+            },
+        );
+        let pr = render_pr_review_prompt(
+            DEFAULT_PR_REVIEW_PROMPT,
+            &PrReviewVars {
+                repo: "acme/app",
+                title: "Part one",
+                branch: "feat/7-part-one",
+                review: &review,
+                without_app: true,
+            },
+        );
+        for p in [issue, pr] {
+            assert!(p.contains("gh pr review 9 --repo acme/app --comment --body-file -"));
+            for v in [Verdict::Approved, Verdict::ChangesRequested] {
+                assert!(p.contains(&format!("`{}`", review_marker(v, "abc123"))));
+            }
+            assert!(!p.contains("--approve") && !p.contains("--request-changes"));
+            assert!(!p.contains("the review app"));
+        }
+        assert!(works_without_app(DEFAULT_REVIEW_PROMPT));
+        assert!(works_without_app(DEFAULT_PR_REVIEW_PROMPT));
+        assert!(!works_without_app("gh pr review --approve"));
     }
 
     #[test]
@@ -1254,8 +1346,10 @@ deny = ["Bash(rm -rf *)"]
                 title: "Part one",
                 branch: "feat/7-part-one",
                 review: &review,
+                without_app: false,
             },
         );
+        assert!(p.contains("gh pr review 9 --repo acme/app --approve --body-file -"));
         assert!(p.contains("pull request acme/app#9: Part one"));
         assert!(p.contains("repos/acme/app/issues/9/labels"));
         assert!(!p.contains("gh issue edit"));
@@ -1325,7 +1419,7 @@ deny = ["Bash(rm -rf *)"]
         };
         let unreviewed = render(false);
         assert!(
-            unreviewed.contains("acme/app#9 at `abc123` conflicts with `main`. GitHub runs no CI")
+            unreviewed.contains("acme/app#9 at `abc123` conflicts with `main`, so it can't merge.")
         );
         assert!(!unreviewed.contains("approved"));
         assert!(

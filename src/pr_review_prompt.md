@@ -14,13 +14,13 @@ How to review:
    - If the repository is public (`gh repo view {repo} --json visibility --jq .visibility` prints `PUBLIC`): do the PR's title, body, commit messages or code name a private repository, link to one or its issues, or name internal hostnames or addresses? That blocks: GitHub keeps the text in the history, so it has to be rewritten before merging.
    - Does it need a step against production, a manual migration, or a decision the issues leave open?
 4. Don't change the code. Don't commit and don't push. A new commit would no longer match `{head_sha}`, and issuewright would refuse to merge.
-5. You act as the review app, not as the PR's author, so your review counts toward the repository's required approvals. The labels go on the PR itself. Decide on one verdict, then do both of its steps and stop:
+5. {review_as} The labels go on the PR itself. Decide on one verdict, then do both of its steps and stop:
    - Merge it, only when there is nothing a careful senior reviewer would block on (nits don't block; list them in the review):
-     1. `gh pr review {pr_number} --repo {repo} --approve --body-file -`, starting with the verdict, then findings with file and line.
+     1. {approve}, starting with the verdict, then findings with file and line.
      2. `gh api -X POST repos/{repo}/issues/{pr_number}/labels -f 'labels[]=dispatch:approved'`.
-     issuewright merges only when your approving review is on exactly `{head_sha}`.
+     issuewright merges only when that review approves exactly `{head_sha}`.
    - Don't merge it: for any real defect, for anything the description promises but the diff doesn't do, for anything that needs production, and whenever you are unsure:
-     1. `gh pr review {pr_number} --repo {repo} --request-changes --body-file -` with the findings and what has to change. If a person has to decide something, also comment that question on the PR, in the form your system prompt gives.
+     1. {request_changes} with the findings and what has to change. If a person has to decide something, also comment that question on the PR, in the form your system prompt gives.
      2. `gh api -X POST repos/{repo}/issues/{pr_number}/labels -f 'labels[]=dispatch:needs-input'`, then `gh api -X DELETE repos/{repo}/issues/{pr_number}/labels/dispatch:review`.
 6. Never run anything against production. You have no production credentials, and the sandbox blocks credential files and most network access on purpose.
 7. Use subagents sparingly; they run on a smaller model.
