@@ -1011,6 +1011,7 @@ mod tests {
     fn clear_dir_removes_read_only_trees() {
         use std::os::unix::fs::PermissionsExt;
         let root = std::env::temp_dir().join(format!("issuewright-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let tmp = root.join("tmp-1");
         let module = tmp.join("gopath/pkg/mod/x@v1");
         std::fs::create_dir_all(&module).unwrap();

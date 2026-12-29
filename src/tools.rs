@@ -467,6 +467,7 @@ mod tests {
     #[test]
     fn a_session_is_found_by_its_key_only() {
         let d = std::env::temp_dir().join(format!("issuewright-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let a = rec(&d, "o/a", 1, "aaaaaaaa-1111-2222-3333-444444444444");
         let b = rec(&d, "o/a", 2, "bbbbbbbb-1111-2222-3333-444444444444");

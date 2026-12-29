@@ -24,8 +24,9 @@ pub enum Merged {
 
 pub struct Gh {
     token: String,
-    /// The `gh` binary; tests point it at a stub.
-    bin: String,
+    /// The `gh` command: the program, then any arguments before gh's own.
+    /// Tests run a stub script as `sh <script>`.
+    bin: Vec<String>,
 }
 
 impl Gh {
@@ -54,7 +55,7 @@ impl Gh {
     pub fn with_token(token: String) -> Self {
         Self {
             token,
-            bin: "gh".into(),
+            bin: vec!["gh".into()],
         }
     }
 
@@ -63,8 +64,9 @@ impl Gh {
     }
 
     fn gh(&self) -> Command {
-        let mut c = Command::new(&self.bin);
-        c.env("GH_TOKEN", &self.token)
+        let mut c = Command::new(&self.bin[0]);
+        c.args(&self.bin[1..])
+            .env("GH_TOKEN", &self.token)
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1");
         c
@@ -1404,10 +1406,21 @@ mod tests {
         assert_eq!((none.state, none.failed.len()), (None, 0));
     }
 
+    /// A fresh, empty test directory: one a failed earlier run left behind
+    /// under the same PID would otherwise still hold its `calls`.
+    fn fresh_dir(name: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("issuewright-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
     /// A stub `gh` that logs its arguments and answers `pr merge` like
     /// GitHub: `--auto` on a clean PR fails, a moved head fails.
+    ///
+    /// The script is run as `sh <script>`, not executed: a child another
+    /// test forks while the script is still open for writing inherits that
+    /// descriptor, and executing the file then fails with ETXTBSY.
     fn stub_gh(dir: &std::path::Path, clean: bool) -> Gh {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir).unwrap();
         let bin = dir.join("gh");
         let script = format!(
@@ -1420,9 +1433,8 @@ exit 0
             log = dir.join("calls").display(),
         );
         std::fs::write(&bin, script).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut gh = Gh::with_token("t".into());
-        gh.bin = bin.display().to_string();
+        gh.bin = vec!["sh".into(), bin.display().to_string()];
         gh
     }
 
@@ -1445,7 +1457,7 @@ exit 0
 
     #[test]
     fn an_answer_is_posted_before_the_issue_is_released() {
-        let root = std::env::temp_dir().join(format!("issuewright-answer-{}", std::process::id()));
+        let root = fresh_dir("answer");
         let r = IssueRef::new("o/r", 7);
 
         let ok = root.join("ok");
@@ -1488,7 +1500,7 @@ exit 0
 
     #[test]
     fn merge_falls_back_to_a_direct_merge_when_clean() {
-        let root = std::env::temp_dir().join(format!("issuewright-merge-{}", std::process::id()));
+        let root = fresh_dir("merge");
         let pr = IssueRef {
             repo: "o/r".into(),
             number: 7,
