@@ -165,7 +165,7 @@ In interactive mode a session asks here first for everything it would otherwise 
 
 When nobody answers within `question_timeout_secs` (default 900; 0 waits forever), issuewright types a message into the session: commit and push the work worth keeping, write the question as a comment on the issue with everything needed to answer it, set `dispatch:needs-input`, and stop. The Stop hook then closes the window, and the slot is free for other work.
 
-Answer on GitHub and set `dispatch:ready`. The next claim resumes that conversation instead of starting a fresh one: in its old slot if that one is free, otherwise in another one with the transcript copied. It starts on the branch it pushed, with a message to read the answer and carry on ([`src/answered_prompt.md`](src/answered_prompt.md)). The claim comment says so. After 7 days, or without the transcript, a fresh session starts as usual. Reviewer and epic-check sessions move their question the same way, but a later release starts them afresh.
+Answer on GitHub and set `dispatch:ready`. The next claim resumes that conversation instead of starting a fresh one: in its old slot if that one is free and healthy, otherwise in another one with the transcript copied. It starts on the branch it pushed, with a message to read the answer and carry on ([`src/answered_prompt.md`](src/answered_prompt.md)). The claim comment says so. After 7 days, or without the transcript, a fresh session starts as usual. Reviewer and epic-check sessions move their question the same way, but a later release starts them afresh.
 
 ### Waiting for CI without a slot
 
@@ -173,7 +173,7 @@ A session doesn't wait for CI. Once it has pushed and opened the PR, it sets `di
 
 - **Running:** nothing happens until the next poll.
 - **Green:** issuewright comments and swaps `dispatch:ci` for `dispatch:review`, and the review starts as usual. A PR that reports no checks at all for 3 minutes counts as green: the repository has no CI.
-- **Red:** once the repository has a free slot, issuewright resumes the same conversation (`claude --resume <id>`) on the PR's branch, with the failed checks and their links as its first message, and sets `dispatch:running`. It prefers the session's old slot; if that one is busy, it copies the transcript into a free slot's project directory and tells the session about the new directory. The session fixes the failure, pushes, and sets `dispatch:ci` again. After three red rounds, or for a failure it didn't cause, it asks you instead: in the session in interactive mode (see [Unanswered questions](#unanswered-questions)), with `dispatch:needs-input` in unattended mode.
+- **Red:** once the repository has a free slot, issuewright resumes the same conversation (`claude --resume <id>`) on the PR's branch, with the failed checks and their links as its first message, and sets `dispatch:running`. It prefers the session's old slot; if that one is busy or unhealthy, it copies the transcript into a free slot's project directory and tells the session about the new directory. The session fixes the failure, pushes, and sets `dispatch:ci` again. After three red rounds, or for a failure it didn't cause, it asks you instead: in the session in interactive mode (see [Unanswered questions](#unanswered-questions)), with `dispatch:needs-input` in unattended mode.
 
 CI fixes go before reviews and new claims. If there is no session to resume (it started before issuewright recorded session ids, or its transcript is gone), or no open PR closes the issue, issuewright sets `dispatch:needs-input` and comments why.
 
@@ -344,6 +344,7 @@ State lives in `<home>/state`:
 - `history.json`, recording when issuewright first claimed a sub-issue of each epic;
 - the one-time comments already posted;
 - `status.json` with the last plan;
+- `unhealthy_slots.json`: the slots set aside because preparing them failed, with the error;
 - `ci.json`: the last implementing session of each issue, to resume it when CI fails, and when issuewright first saw each `dispatch:ci` PR's head commit.
 
 A slot's temp directory (`tmp-<i>`) is emptied before each session. Read-only directories, such as Go's module cache, are made writable first. Files issuewright can't remove at all, such as a socket directory a container's user owns, move to `slots/<repo>/.trash/`, and issuewright retries at every reset; remove what stays there as root.
@@ -353,6 +354,8 @@ A slot's temp directory (`tmp-<i>`) is emptied before each session. Read-only di
 issuewright logs every error, and some come back poll after poll: a slot it can't clear, a full disk, a broken token. When an error of the same kind (numbers and commit hashes don't count, so the same failure for different issues is one kind) shows up in `alarm_after_polls` consecutive polls (3 by default), issuewright raises an alarm. It logs `alarm: failing for 3 min (12 like it): …`, runs `alarm_command` (by default a 15-second tmux message), and shows the alarm in red in `issuewright watch` and `issuewright status`. When the error stops, it logs `alarm cleared` and runs `alarm_command` again. `{message}` in the command is the text with quotes removed, and `ISSUEWRIGHT_ALARM` holds it as is, so a command can send it on, for example to your phone.
 
 An issue whose session fails to start, or whose CI or merge check fails, isn't retried every poll. The first retry is the next poll, because most such failures are gone by then, then after 2, 4, 8 and at most 30 minutes. Meanwhile it shows as "failed N times, next try at HH:MM", and the slot goes to the next issue.
+
+A slot that can't be prepared, such as one with a damaged worktree, is set aside, and the same attempt goes on in the repository's next free slot. issuewright tells such a slot from a branch git refuses by preparing the slot once more on the default branch: if that works, the slot stays in use and the failure counts for the issue. It checks a slot it set aside again after 1, 2, 4, 8 and then every 10 minutes, logs one line per failed check, and uses the slot again once a check succeeds. Until then `issuewright status` and `issuewright watch` show the slot as unhealthy with its last error, and it raises an alarm like any error that lasts. While all slots of a repository are taken or set aside, its issues wait with "no free slot".
 
 New sessions (claims, reviews, CI fixes, rebases, epic checks; for load, all but `priority:P0` claims) wait while the disk of `home`, or of a path in `disk_paths`, has less than `min_free_disk_gb` free (10 by default), or while the five-minute load average is above `max_load` (off by default). Running sessions go on. issuewright logs when the hold starts and ends, the plan shows it as the wait reason, and a hold that lasts raises an alarm too.
 

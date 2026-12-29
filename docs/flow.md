@@ -84,7 +84,8 @@ At start, issuewright warns about each `auto_merge` repository without the revie
 
 ```mermaid
 flowchart TD
-    P0(["Poll"]) --> P1["Snapshot: open issues with a dispatch:* label,<br/>their epics' sub-issues, blocker statuses<br/>(about 3 GraphQL points)"]
+    P0(["Poll"]) --> P0a["Check slots set aside as unhealthy,<br/>if due: 1, 2, 4, 8, then every 10 min;<br/>one that works is used again"]
+    P0a --> P1["Snapshot: open issues with a dispatch:* label,<br/>their epics' sub-issues, blocker statuses<br/>(about 3 GraphQL points)"]
     P1 --> P2["Close finished windows<br/>issue closed or split: at once<br/>end label reached: after close_done_after_secs"]
     P2 --> P3["Free slots of ended sessions"]
     P3 --> P3a{"Ended while<br/>dispatch:running?"}

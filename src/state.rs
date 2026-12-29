@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::model::IssueRef;
 use crate::scheduler::{History, Plan};
+use crate::slot_health::UnhealthySlot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -345,6 +346,14 @@ impl State {
     }
     pub fn save_ci_watch(&self, w: &CiWatch) -> Result<()> {
         write_json(&self.dir.join("ci.json"), w)
+    }
+
+    /// The slots set aside because preparing them failed.
+    pub fn unhealthy_slots(&self) -> Result<Vec<UnhealthySlot>> {
+        read_json(&self.dir.join("unhealthy_slots.json"))
+    }
+    pub fn save_unhealthy_slots(&self, s: &[UnhealthySlot]) -> Result<()> {
+        write_json(&self.dir.join("unhealthy_slots.json"), &s)
     }
 
     pub fn status(&self) -> Result<Status> {

@@ -27,6 +27,7 @@ use ratatui::widgets::{Bar, BarChart, BarGroup, Block, Paragraph, Row, Table, Wr
 use crate::config::Config;
 use crate::graph::{self, End, Stall};
 use crate::model::*;
+use crate::slot_health::{self, UnhealthySlot};
 use crate::state::{Kind, SlotLock, State, Status, Waiting};
 use crate::stats::{self, Day, Tokens};
 use crate::tmux;
@@ -47,6 +48,7 @@ const LOG_TAIL: u64 = 1 << 20;
 struct View {
     status: Status,
     locks: Vec<SlotLock>,
+    unhealthy: Vec<UnhealthySlot>,
     windows: Option<BTreeSet<String>>,
     stalls: Vec<Stall>,
     error: Option<String>,
@@ -82,10 +84,14 @@ impl View {
                 Some(format!("{e:#}")),
             ),
         };
+        let unhealthy = State::open(cfg.state_dir())
+            .and_then(|s| s.unhealthy_slots())
+            .unwrap_or_default();
         let stalls = graph::analyze(&status.graph, &status.plan);
         Self {
             status,
             locks,
+            unhealthy,
             windows: tmux::window_ids(),
             stalls,
             error,
@@ -746,7 +752,8 @@ fn sparkline(
 }
 
 /// The busy slots, those asking you first, then the oldest; the free ones
-/// in one line at the end, so the active sessions always fit.
+/// in one line at the end, so the active sessions always fit, after those set
+/// aside because preparing them failed.
 fn session_rows(cfg: &Config, v: &View) -> Rows {
     let mut out = Rows::default();
     let mut busy: Vec<&SlotLock> = v.locks.iter().collect();
@@ -804,6 +811,23 @@ fn session_rows(cfg: &Config, v: &View) -> Rows {
             }),
         );
     }
+    let mut set_aside = 0;
+    for r in &cfg.repos {
+        for u in slot_health::set_aside(r, &v.locks, &v.unhealthy) {
+            set_aside += 1;
+            out.push(
+                Line::from(vec![
+                    Span::raw(format!("{:<w$} {} ", v.repo(r.short()), u.slot)),
+                    Span::styled(
+                        format!("unhealthy {} ", ago(u.since)),
+                        Style::new().red().bold(),
+                    ),
+                    Span::styled(u.error.clone(), dim()),
+                ]),
+                None,
+            );
+        }
+    }
     let free: Vec<String> = cfg
         .repos
         .iter()
@@ -812,14 +836,15 @@ fn session_rows(cfg: &Config, v: &View) -> Rows {
                 .locks
                 .iter()
                 .filter(|l| l.repo.eq_ignore_ascii_case(&r.name))
-                .count();
+                .count()
+                + slot_health::set_aside(r, &v.locks, &v.unhealthy).len();
             let n = r.slots.saturating_sub(used);
             let name = v.repo(r.short()).to_string();
             (n > 0).then(|| if n > 1 { format!("{name} ×{n}") } else { name })
         })
         .collect();
     if !free.is_empty() {
-        let n: usize = cfg.repos.iter().map(|r| r.slots).sum::<usize>() - v.locks.len();
+        let n: usize = cfg.repos.iter().map(|r| r.slots).sum::<usize>() - v.locks.len() - set_aside;
         out.push(
             Line::from(vec![
                 Span::styled(
