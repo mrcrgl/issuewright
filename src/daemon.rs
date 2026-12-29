@@ -52,6 +52,10 @@ pub struct Daemon {
     review_repos: BTreeSet<String>,
     /// Epics seen closed, so later polls don't look them up again.
     closed_epics: BTreeSet<(String, u64)>,
+    /// The open issues with sub-issues, and when issuewright last searched the
+    /// repositories for them (see [`EPIC_SEARCH`]).
+    epics: BTreeMap<(String, u64), IssueBrief>,
+    epics_searched: Option<Instant>,
     /// The agent that signs the sessions' commits (`session.signing_key`).
     signing: Option<crate::signing::Agent>,
     /// Why epics whose sub-issues are all closed weren't checked this poll,
@@ -91,6 +95,10 @@ fn which(bin: &str) -> Result<PathBuf> {
     }
     bail!("{bin} not found on PATH")
 }
+
+/// How often issuewright reads all open issues to find epics none of whose
+/// sub-issues carries a `dispatch:*` label. The others show up in every poll.
+const EPIC_SEARCH: Duration = Duration::from_secs(600);
 
 /// The priority that goes first: P0.
 const URGENT: u8 = 0;
@@ -137,6 +145,8 @@ impl Daemon {
             app,
             review_repos: BTreeSet::new(),
             closed_epics: BTreeSet::new(),
+            epics: BTreeMap::new(),
+            epics_searched: None,
             signing,
             epic_notes: Vec::new(),
             config_text,
@@ -669,6 +679,12 @@ impl Daemon {
         };
         self.comment_unresolvable(&plan)?;
         self.comment_epics_without_sub_issues(&snap)?;
+        // For the screen and the label only, so a failure keeps the last
+        // state and doesn't fail the poll.
+        if let Err(e) = self.update_epics(&snap) {
+            self.error(&format!("reading the epics failed: {e:#}"));
+        }
+        self.label_epics();
 
         let mut plan_out = plan.clone();
         plan_out.notes.extend(self.epic_notes.iter().cloned());
@@ -691,13 +707,15 @@ impl Daemon {
             .filter(|l| session_done(l, &snap))
             .map(|l| l.issue.clone())
             .collect();
+        let epics = crate::graph::epics(&snap, self.epics.values());
         let mut status = Status {
             last_poll: Some(Utc::now()),
             last_error: None,
             mode: Some(self.opts.mode),
             plan: plan_out,
             done_waiting_to_close: done_waiting,
-            graph: crate::graph::build(&snap, &self.policy()),
+            graph: crate::graph::build(&snap, &self.policy(), &epics),
+            epics,
             usage: self.state.status().map(|s| s.usage).unwrap_or_default(),
             alarms: self.alarms.active(),
             hold: self.hold.clone(),
@@ -751,6 +769,60 @@ impl Daemon {
             }
         }
         Ok(claimed)
+    }
+
+    /// Reads the open epics afresh: those known, those in the snapshot, and
+    /// every [`EPIC_SEARCH`] the ones a search of all open issues finds.
+    fn update_epics(&mut self, snap: &Snapshot) -> Result<()> {
+        let mut refs: BTreeMap<(String, u64), IssueRef> = self
+            .epics
+            .values()
+            .map(|b| &b.r)
+            .chain(snap.epics.values().map(|e| &e.status.r))
+            .chain(
+                snap.issues
+                    .iter()
+                    .filter(|i| i.sub_issue_count > 0)
+                    .map(Issue::r),
+            )
+            .map(|r| (r.key(), r.clone()))
+            .collect();
+        let search = self
+            .epics_searched
+            .is_none_or(|t| t.elapsed() >= EPIC_SEARCH);
+        if search {
+            let found = self.gh.open_epics(&self.repos())?;
+            refs.extend(found.into_iter().map(|r| (r.key(), r)));
+        }
+        let refs: Vec<IssueRef> = refs.into_values().collect();
+        let mut briefs = self.gh.issue_briefs(&refs)?;
+        briefs.retain(|_, b| b.state == IssueState::Open && b.sub_issues > 0);
+        self.epics = briefs;
+        if search {
+            self.epics_searched = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Labels the open epics of the configured repositories `epic`.
+    fn label_epics(&mut self) {
+        let missing: Vec<IssueRef> = self
+            .epics
+            .values()
+            .filter(|b| !b.has_label(EPIC) && self.cfg.repo(&b.r.repo).is_some())
+            .map(|b| b.r.clone())
+            .collect();
+        for r in missing {
+            match self.gh.edit_labels(&r, &[EPIC], &[]) {
+                Ok(()) => {
+                    self.log(&format!("{r}: has sub-issues, labeled {EPIC}"));
+                    if let Some(b) = self.epics.get_mut(&r.key()) {
+                        b.labels.push(EPIC.to_string());
+                    }
+                }
+                Err(e) => self.error(&format!("{r}: labeling it {EPIC} failed: {e:#}")),
+            }
+        }
     }
 
     /// A released `type:epic` issue without sub-issues is skipped; say once
@@ -2648,7 +2720,7 @@ pub fn epic_fingerprint(b: &IssueBrief, blockers: &[(IssueRef, bool)]) -> String
         .labels
         .iter()
         .map(|l| l.to_lowercase())
-        .filter(|l| ![RUNNING, NEEDS_INPUT, READY].contains(&l.as_str()))
+        .filter(|l| ![RUNNING, NEEDS_INPUT, READY, EPIC].contains(&l.as_str()))
         .collect();
     labels.sort();
     let mut deps: Vec<String> = blockers
@@ -3192,6 +3264,7 @@ mod tests {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             sub_issues: subs,
             sub_issues_closed: closed,
+            parent: None,
             body: String::new(),
             blockers: vec![],
         }

@@ -191,6 +191,9 @@ pub struct Status {
     /// The `dispatch:*` issues and their blockers.
     #[serde(default)]
     pub graph: Vec<crate::graph::Node>,
+    /// The open epics with their progress.
+    #[serde(default)]
+    pub epics: Vec<crate::graph::EpicNode>,
     /// The last day's slot usage, oldest first.
     #[serde(default)]
     pub usage: Vec<Usage>,
