@@ -29,7 +29,10 @@ flowchart TD
     K -. "hook couldn't decide:<br/>you close it, or<br/>close_done_after_secs elapsed" .-> K
     K --> I{"issuewright polls the PR's checks:<br/>CI green?"}
     I -- "still running" --> I
-    I -- "red, and a slot is free" --> I1["issuewright resumes the same conversation<br/>(another slot: transcript copied)<br/>with the failed checks; dispatch:running"]
+    I -- "red on a failure already handled" --> IW{"Unchanged for 15 minutes,<br/>no check running?"}
+    IW -- "no" --> I
+    IW -- "yes" --> NI
+    I -- "red on a new failure,<br/>and a slot is free" --> I1["issuewright resumes the same conversation<br/>(another slot: transcript copied)<br/>with the failed checks; dispatch:running"]
     I1 --> I2{"Own failure,<br/>under 3 rounds?"}
     I2 -- "yes" --> I3["Reads failed logs, fixes, pushes"] --> H1
     I2 -- "no" --> NI
@@ -91,7 +94,7 @@ flowchart TD
     P3a -- "yes" --> P3b["dispatch:needs-input + comment"]
     P3a -- "no" --> P4
     P3b --> P4
-    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>red: resume the session that pushed"]
+    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>new failure: resume the session that pushed"]
     P4a --> P4b["Check dispatch:merging PRs<br/>conflicting: auto-merge off,<br/>resume the session to rebase"]
     P4b --> P4c["Sessions whose question waited question_timeout_secs:<br/>told to move it to GitHub and stop"]
     P4c --> P5["Start reviews (auto_merge repos<br/>with the review app installed)<br/>for dispatch:review issues with no session"]

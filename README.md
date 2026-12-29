@@ -174,6 +174,7 @@ A session doesn't wait for CI. Once it has pushed and opened the PR, it sets `di
 - **Running:** nothing happens until the next poll.
 - **Green:** issuewright comments and swaps `dispatch:ci` for `dispatch:review`, and the review starts as usual. A PR that reports no checks at all for 3 minutes counts as green: the repository has no CI.
 - **Red:** once the repository has a free slot, issuewright resumes the same conversation (`claude --resume <id>`) on the PR's branch, with the failed checks and their links as its first message, and sets `dispatch:running`. It prefers the session's old slot; if that one is busy, it copies the transcript into a free slot's project directory and tells the session about the new directory. The session fixes the failure, pushes, and sets `dispatch:ci` again. After three red rounds, or for a failure it didn't cause, it asks you instead: in the session in interactive mode (see [Unanswered questions](#unanswered-questions)), with `dispatch:needs-input` in unattended mode.
+- **Red, already handled:** issuewright resumes a session once per failure, that is, per head commit and set of failed checks. A session that re-ran a flaky job hands the PR back on the same commit, which stays red until the re-run registers; issuewright then waits for the result. A re-run that fails again, another failed check or a new commit resumes the session again. When the handled failure stays for 15 minutes with no check running, issuewright sets `dispatch:needs-input` and comments why.
 
 CI fixes go before reviews and new claims. If there is no session to resume (it started before issuewright recorded session ids, or its transcript is gone), or no open PR closes the issue, issuewright sets `dispatch:needs-input` and comments why.
 
@@ -344,7 +345,7 @@ State lives in `<home>/state`:
 - `history.json`, recording when issuewright first claimed a sub-issue of each epic;
 - the one-time comments already posted;
 - `status.json` with the last plan;
-- `ci.json`: the last implementing session of each issue, to resume it when CI fails, and when issuewright first saw each `dispatch:ci` PR's head commit.
+- `ci.json`: the last implementing session of each issue, to resume it when CI fails, when issuewright first saw each `dispatch:ci` PR's head commit, and the CI failure it last resumed each session for.
 
 A slot's temp directory (`tmp-<i>`) is emptied before each session. Read-only directories, such as Go's module cache, are made writable first. Files issuewright can't remove at all, such as a socket directory a container's user owns, move to `slots/<repo>/.trash/`, and issuewright retries at every reset; remove what stays there as root.
 

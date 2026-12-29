@@ -20,7 +20,9 @@ use crate::model::*;
 use crate::scheduler::{Capacity, Entry, History, Plan, Policy, Verdict, schedule};
 use crate::session;
 use crate::slots::{self, Slot};
-use crate::state::{Asked, CiSeen, Conversation, Kind, Mode, ReviewedPr, SlotLock, State, Status};
+use crate::state::{
+    Asked, CiHandled, CiSeen, Conversation, Kind, Mode, ReviewedPr, SlotLock, State, Status,
+};
 use crate::tmux;
 
 pub struct Options {
@@ -1817,6 +1819,15 @@ impl Daemon {
         let mut w = self.state.ci_watch()?;
         let keys: BTreeSet<String> = waiting.iter().map(|i| History::key(i.r())).collect();
         w.seen.retain(|k, _| keys.contains(k));
+        // Kept while the resumed session runs. An issue that went to you
+        // starts over: setting it to `dispatch:ci` again resumes once more.
+        let open: BTreeSet<String> = snap
+            .issues
+            .iter()
+            .filter(|i| i.status.state == IssueState::Open && !i.status.has_label(NEEDS_INPUT))
+            .map(|i| History::key(i.r()))
+            .collect();
+        w.handled.retain(|k, _| open.contains(k));
         self.state.save_ci_watch(&w)?;
         for issue in waiting {
             if self
@@ -1864,6 +1875,14 @@ impl Daemon {
             }
         };
         let verdict = ci_verdict(checks.state.as_deref(), Utc::now() - seen.at);
+        let mut red = RedStep::Resume;
+        if let Some(h) = w.handled.get_mut(&key) {
+            let before = h.idle_since;
+            red = red_step(h, &checks, Utc::now());
+            if h.idle_since != before {
+                self.state.save_ci_watch(&w)?;
+            }
+        }
         if verdict == CiVerdict::Pending || !self.still_waits_for_ci(r) {
             return Ok(());
         }
@@ -1921,6 +1940,28 @@ impl Daemon {
                     ),
                 ),
             };
+        }
+        match red {
+            RedStep::Resume => {}
+            RedStep::Wait => return Ok(()),
+            RedStep::Stalled => {
+                self.hand_back(
+                    r,
+                    CI,
+                    &format!(
+                        "CI is still red on {} at `{}`:\n\n{}\n\nissuewright already resumed the session for this \
+                         failure. It handed the PR back without a new commit, and for {} minutes no check has run \
+                         again. Re-run the failed checks or fix them, then set `{CI}`, or set `{READY}` for a new \
+                         session on the branch.",
+                        pr.r,
+                        checks.head_sha,
+                        failed_list(&checks),
+                        CI_STALL_SECS / 60
+                    ),
+                )?;
+                w.handled.remove(&key);
+                return self.state.save_ci_watch(&w);
+            }
         }
         let Some(conv) = w.sessions.get(&key).cloned() else {
             return self.hand_back(
@@ -2071,6 +2112,18 @@ impl Daemon {
             session_id: Some(conv.session_id.clone()),
         })?;
         self.remember_conversation(r, &conv.session_id, index, &slot)?;
+        if let Wake::CiFailed(checks) = wake {
+            let mut w = self.state.ci_watch()?;
+            w.handled.insert(
+                History::key(r),
+                CiHandled {
+                    head_sha: checks.head_sha.clone(),
+                    failed_ids: checks.failed_ids.clone(),
+                    idle_since: None,
+                },
+            );
+            self.state.save_ci_watch(&w)?;
+        }
         self.gh.comment(
             r,
             &format!(
@@ -2764,6 +2817,42 @@ pub fn ci_verdict(state: Option<&str>, waited: chrono::Duration) -> CiVerdict {
     }
 }
 
+/// How long a PR may stay red on a failure its session already handled, with
+/// no check running, before the issue goes to you. Longer than
+/// [`NO_CHECKS_GRACE_SECS`]: a re-run that registers late would otherwise turn
+/// green on an issue nobody watches any more.
+const CI_STALL_SECS: i64 = 900;
+
+/// What a red CI calls for when a session was already resumed for one.
+#[derive(Debug, PartialEq, Eq)]
+enum RedStep {
+    /// A failure no session was resumed for.
+    Resume,
+    /// The handled failure; a re-run may still register or finish.
+    Wait,
+    /// The handled failure, unchanged for [`CI_STALL_SECS`].
+    Stalled,
+}
+
+/// Compares `checks` with the failure `handled` and keeps its `idle_since`.
+/// Fewer failed checks than before are no new failure.
+fn red_step(handled: &mut CiHandled, checks: &Checks, now: DateTime<Utc>) -> RedStep {
+    if handled.head_sha != checks.head_sha || !checks.failed_ids.is_subset(&handled.failed_ids) {
+        return RedStep::Resume;
+    }
+    let red = matches!(checks.state.as_deref(), Some("FAILURE" | "ERROR"));
+    if !red || checks.running {
+        handled.idle_since = None;
+        return RedStep::Wait;
+    }
+    let since = *handled.idle_since.get_or_insert(now);
+    if now - since >= chrono::Duration::seconds(CI_STALL_SECS) {
+        RedStep::Stalled
+    } else {
+        RedStep::Wait
+    }
+}
+
 fn failed_list(c: &Checks) -> String {
     if c.failed.is_empty() {
         return "- (GitHub names no failed check; the rollup reports a failure)".into();
@@ -3257,6 +3346,75 @@ mod tests {
         // No checks yet: maybe not registered; after the grace, none exist.
         assert_eq!(ci_verdict(None, s(10)), CiVerdict::Pending);
         assert_eq!(ci_verdict(None, s(NO_CHECKS_GRACE_SECS)), CiVerdict::Green);
+    }
+
+    fn red(sha: &str, ids: &[&str]) -> Checks {
+        Checks {
+            head_sha: sha.into(),
+            state: Some("FAILURE".into()),
+            failed: ids.iter().map(|i| format!("{i}: url")).collect(),
+            failed_ids: ids.iter().map(|i| i.to_string()).collect(),
+            running: false,
+        }
+    }
+
+    fn handled(c: &Checks) -> CiHandled {
+        CiHandled {
+            head_sha: c.head_sha.clone(),
+            failed_ids: c.failed_ids.clone(),
+            idle_since: None,
+        }
+    }
+
+    #[test]
+    fn a_handled_ci_failure_resumes_no_second_time() {
+        let c = red("abc", &["lint1", "test1"]);
+        let mut h = handled(&c);
+        assert_eq!(red_step(&mut h, &c, Utc::now()), RedStep::Wait);
+        // One of the two passed when re-run: nothing new failed.
+        let fewer = red("abc", &["test1"]);
+        assert_eq!(red_step(&mut h, &fewer, Utc::now()), RedStep::Wait);
+    }
+
+    #[test]
+    fn a_new_ci_failure_resumes() {
+        let mut h = handled(&red("abc", &["lint1"]));
+        let now = Utc::now();
+        // The re-run failed again, another job failed, a new commit failed.
+        for c in [
+            red("abc", &["lint2"]),
+            red("abc", &["lint1", "test1"]),
+            red("def", &["lint1"]),
+        ] {
+            assert_eq!(red_step(&mut h, &c, now), RedStep::Resume, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_handled_ci_failure_that_stays_goes_to_you() {
+        let c = red("abc", &["lint1", "test1"]);
+        let mut h = handled(&c);
+        let t = Utc::now();
+        let s = chrono::Duration::seconds;
+        assert_eq!(red_step(&mut h, &c, t), RedStep::Wait);
+        assert_eq!(
+            red_step(&mut h, &c, t + s(CI_STALL_SECS - 1)),
+            RedStep::Wait
+        );
+        assert_eq!(red_step(&mut h, &c, t + s(CI_STALL_SECS)), RedStep::Stalled);
+
+        // A re-run in progress is no stall, even while the rollup stays red
+        // for the other check. The wait starts over once it's finished.
+        let mut rerun = red("abc", &["test1"]);
+        rerun.running = true;
+        let later = t + s(2 * CI_STALL_SECS);
+        assert_eq!(red_step(&mut h, &rerun, later), RedStep::Wait);
+        rerun.running = false;
+        assert_eq!(red_step(&mut h, &rerun, later + s(60)), RedStep::Wait);
+        assert_eq!(
+            red_step(&mut h, &rerun, later + s(60 + CI_STALL_SECS)),
+            RedStep::Stalled
+        );
     }
 
     #[test]

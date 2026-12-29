@@ -96,6 +96,10 @@ pub struct CiWatch {
     /// When issuewright first saw each issue at `dispatch:ci` with its PR at
     /// this head commit.
     pub seen: BTreeMap<String, CiSeen>,
+    /// The CI failure issuewright last resumed each issue's session for, so
+    /// it doesn't resume it for the same one again.
+    #[serde(default)]
+    pub handled: BTreeMap<String, CiHandled>,
     /// Issues whose session moved its unanswered question to GitHub; the
     /// next claim resumes that conversation.
     #[serde(default)]
@@ -170,6 +174,18 @@ pub struct EpicChecked {
 pub struct CiSeen {
     pub head_sha: String,
     pub at: DateTime<Utc>,
+}
+
+/// A CI failure a session was resumed for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiHandled {
+    pub head_sha: String,
+    /// The failed checks' IDs ([`crate::github::Checks::failed_ids`]).
+    pub failed_ids: BTreeSet<String>,
+    /// Since when the issue waits for CI again with this failure unchanged
+    /// and no check running.
+    #[serde(default)]
+    pub idle_since: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
