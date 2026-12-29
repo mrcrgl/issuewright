@@ -225,6 +225,23 @@ pub fn reset(slot: &Slot, branch: &str, token: &str) -> Result<Reset> {
     })
 }
 
+/// Whether the slot itself works, whatever branch is wanted: does what
+/// [`reset`] does to it, but leaves it detached on the default branch.
+pub fn check(slot: &Slot, token: &str) -> Result<()> {
+    let dir = &slot.dir;
+    clear_stale_locks(slot)?;
+    git(dir, token, &["fetch", "--prune", "origin"])?;
+    let start = format!("origin/{}", default_branch(&slot.base, token)?);
+    git(dir, token, &["reset", "--hard"])?;
+    git(dir, token, &["clean", "-fdx", "-e", "target/"])?;
+    git(
+        dir,
+        token,
+        &["switch", "--discard-changes", "--detach", &start],
+    )?;
+    empty_dir(&slot.tmp)
+}
+
 /// Leaves `dir` existing and empty. A session needs its temp directory: it
 /// is `TMPDIR`, and the sandbox puts its sockets there, so without it no
 /// command runs.
@@ -755,6 +772,15 @@ mod tests {
         // And back: slot 1 takes it again from the now idle slot 2.
         reset(&slot, "feat/1-x", "").unwrap();
         assert_eq!(sh(&slot.dir, &["branch", "--show-current"]), "feat/1-x");
+
+        // A check tells a branch git refuses from a slot that doesn't work.
+        assert!(reset(&slot, "feat/1-x/below", "").is_err());
+        check(&slot, "").unwrap();
+        assert_eq!(sh(&slot.dir, &["branch", "--show-current"]), "");
+        let git_dir = worktree_git_dir(&slot).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "broken").unwrap();
+        assert!(check(&slot, "").is_err());
+        check(&other, "").unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -22,6 +22,7 @@ use crate::health::{self, Alarms, Backoff, Event};
 use crate::model::*;
 use crate::scheduler::{Capacity, Entry, History, Plan, Policy, Verdict, schedule};
 use crate::session;
+use crate::slot_health::{self, NoFreeSlot};
 use crate::slots::{self, Slot};
 use crate::state::{
     Asked, CiHandled, CiSeen, Conversation, Kind, Mode, ReviewedPr, SlotLock, State, Status,
@@ -186,6 +187,9 @@ impl Daemon {
                 self.backoff.borrow_mut().ok(&r.key());
                 Some(v)
             }
+            // The issue isn't at fault and waits for a slot; why a slot was
+            // set aside is logged already.
+            Err(e) if e.is::<NoFreeSlot>() => None,
             Err(e) => {
                 self.error(&format!("{r}: {what} failed: {e:#}"));
                 self.backoff.borrow_mut().fail(&r.key(), Utc::now());
@@ -294,19 +298,21 @@ impl Daemon {
         }
     }
 
-    fn capacity(&self, locks: &[SlotLock]) -> Capacity {
+    fn capacity(&self, locks: &[SlotLock]) -> Result<Capacity> {
+        let unhealthy = self.state.unhealthy_slots()?;
         let mut free = BTreeMap::new();
         for r in &self.cfg.repos {
             let used = locks
                 .iter()
                 .filter(|l| l.repo.eq_ignore_ascii_case(&r.name))
-                .count();
+                .count()
+                + slot_health::set_aside(r, locks, &unhealthy).len();
             free.insert(r.name.to_lowercase(), r.slots.saturating_sub(used));
         }
-        Capacity {
+        Ok(Capacity {
             running: locks.len(),
             free_slots: free,
-        }
+        })
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -321,7 +327,7 @@ impl Daemon {
             let plan = schedule(
                 &snap,
                 &self.policy(),
-                &self.capacity(&locks),
+                &self.capacity(&locks)?,
                 &self.state.history()?,
             );
             print_plan(&plan, &locks);
@@ -349,6 +355,9 @@ impl Daemon {
             let t0 = Instant::now();
             self.reload_config();
             self.check_resources();
+            if let Err(e) = self.check_unhealthy_slots() {
+                self.error(&format!("checking the unhealthy slots failed: {e:#}"));
+            }
             match self.cycle() {
                 Ok(claimed) => started_here.extend(claimed),
                 Err(e) => {
@@ -677,7 +686,7 @@ impl Daemon {
         let plan = if self.stop.load(Ordering::SeqCst) {
             Plan::default()
         } else {
-            schedule(&snap, &self.policy(), &self.capacity(&locks), &hist)
+            schedule(&snap, &self.policy(), &self.capacity(&locks)?, &hist)
         };
         self.comment_unresolvable(&plan)?;
         self.comment_epics_without_sub_issues(&snap)?;
@@ -754,7 +763,7 @@ impl Daemon {
             },
             ..self.policy()
         };
-        let plan = schedule(snap, &policy, &self.capacity(&self.state.locks()?), hist);
+        let plan = schedule(snap, &policy, &self.capacity(&self.state.locks()?)?, hist);
         let mut claimed = Vec::new();
         for entry in plan.claims() {
             let res = self.claim(entry, snap, hist);
@@ -945,16 +954,85 @@ impl Daemon {
         Ok(t)
     }
 
-    /// The lowest free slot of `repo`.
-    fn free_slot(&self, repo: &RepoConfig) -> Result<usize> {
+    /// A free slot of `repo` on a clean `branch`: `preferred` if it is free
+    /// and healthy, else the lowest one that is. A slot that can't be
+    /// prepared is set aside and the next one tried; without one left, the
+    /// error is [`NoFreeSlot`]. A failure that isn't the slot's, such as a
+    /// branch git refuses, would hit every slot, so it is returned instead.
+    fn acquire_slot(
+        &self,
+        repo: &RepoConfig,
+        preferred: Option<usize>,
+        branch: &str,
+        avoid_merged: bool,
+    ) -> Result<(usize, Slot, slots::Reset)> {
+        loop {
+            let index = slot_health::choose(
+                repo,
+                &self.state.locks()?,
+                &self.state.unhealthy_slots()?,
+                preferred,
+            )?;
+            let e = match self.prepare_slot(repo, index, branch, avoid_merged) {
+                Ok((slot, reset)) => return Ok((index, slot, reset)),
+                Err(e) => e,
+            };
+            if self.check_slot(repo, index).is_ok() {
+                return Err(e);
+            }
+            self.set_aside(repo, index, &e)?;
+        }
+    }
+
+    /// Prepares the slot without a branch to work on, to see whether it works.
+    fn check_slot(&self, repo: &RepoConfig, index: usize) -> Result<()> {
+        slots::check(&self.open_slot(repo, index)?, self.gh.token())
+    }
+
+    /// Marks a slot unhealthy, or still so, and logs why.
+    fn set_aside(&self, repo: &RepoConfig, index: usize, e: &anyhow::Error) -> Result<()> {
+        let mut all = self.state.unhealthy_slots()?;
+        slot_health::record_failure(&mut all, &repo.name, index, &format!("{e:#}"), Utc::now());
+        self.state.save_unhealthy_slots(&all)?;
+        if let Some(u) = slot_health::find(&all, &repo.name, index) {
+            self.error(&unhealthy_line(repo, u));
+        }
+        Ok(())
+    }
+
+    /// Checks the free unhealthy slots that are due, and uses those that work
+    /// again. The others count toward the alarms at every poll, but are logged
+    /// only when a check fails.
+    fn check_unhealthy_slots(&self) -> Result<()> {
+        let mut all = self.state.unhealthy_slots()?;
+        let configured = all.len();
+        all.retain(|u| self.cfg.repo(&u.repo).is_some_and(|r| u.slot <= r.slots));
+        if all.len() != configured {
+            self.state.save_unhealthy_slots(&all)?;
+        }
         let locks = self.state.locks()?;
-        (1..=repo.slots)
-            .find(|i| {
-                !locks
-                    .iter()
-                    .any(|l| l.repo.eq_ignore_ascii_case(&repo.name) && l.slot == *i)
-            })
-            .context("no free slot")
+        for repo in &self.cfg.repos {
+            for u in slot_health::set_aside(repo, &locks, &all) {
+                if u.next_check() > Utc::now() {
+                    self.errors.borrow_mut().push(unhealthy_line(repo, u));
+                    continue;
+                }
+                match self.check_slot(repo, u.slot) {
+                    Ok(()) => {
+                        let mut left = self.state.unhealthy_slots()?;
+                        slot_health::recover(&mut left, &repo.name, u.slot);
+                        self.state.save_unhealthy_slots(&left)?;
+                        self.log(&format!(
+                            "{} slot {}: works again, back in use",
+                            repo.short(),
+                            u.slot
+                        ));
+                    }
+                    Err(e) => self.set_aside(repo, u.slot, &e)?,
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether another session fits, overall and in `repo`.
@@ -963,7 +1041,7 @@ impl Daemon {
             return Ok(false);
         }
         let locks = self.state.locks()?;
-        let cap = self.capacity(&locks);
+        let cap = self.capacity(&locks)?;
         Ok(cap.running < self.cfg.max_sessions
             && cap
                 .free_slots
@@ -973,10 +1051,6 @@ impl Daemon {
                 > 0)
     }
 
-    /// Creates the slot if needed and puts it on a clean `branch`. With
-    /// `avoid_merged`, a branch whose remote tip was already merged as a PR is
-    /// not continued; the work starts afresh from the default branch on
-    /// `<branch>-2`.
     /// The public key `repo`'s sessions sign with, if they sign.
     fn signing_key(&self, repo: &RepoConfig) -> Option<&str> {
         self.signing
@@ -985,15 +1059,10 @@ impl Daemon {
             .map(|a| a.public_key.as_str())
     }
 
-    fn prepare_slot(
-        &self,
-        repo: &RepoConfig,
-        index: usize,
-        branch: &str,
-        avoid_merged: bool,
-    ) -> Result<(Slot, slots::Reset)> {
+    /// Creates the slot if needed, and clears what would fail its next git
+    /// command.
+    fn open_slot(&self, repo: &RepoConfig, index: usize) -> Result<Slot> {
         let slot = Slot::new(&self.cfg, repo, index);
-        let token = self.gh.token();
         if let Some(bytes) = slots::enforce_disk_cap(&slot, repo)? {
             self.log(&format!(
                 "{} slot {index}: removed target/ ({} GB)",
@@ -1010,8 +1079,8 @@ impl Daemon {
                 names.join(", ")
             ));
         }
-        slots::ensure(&slot, repo, token, self.signing_key(repo))?;
-        let ended = slots::end_unfinished(&slot.dir, token)?;
+        slots::ensure(&slot, repo, self.gh.token(), self.signing_key(repo))?;
+        let ended = slots::end_unfinished(&slot.dir, self.gh.token())?;
         if !ended.is_empty() {
             self.log(&format!(
                 "{} slot {index}: ended git operations left unfinished: {}",
@@ -1019,6 +1088,22 @@ impl Daemon {
                 ended.join(", ")
             ));
         }
+        Ok(slot)
+    }
+
+    /// Creates the slot if needed and puts it on a clean `branch`. With
+    /// `avoid_merged`, a branch whose remote tip was already merged as a PR is
+    /// not continued; the work starts afresh from the default branch on
+    /// `<branch>-2`.
+    fn prepare_slot(
+        &self,
+        repo: &RepoConfig,
+        index: usize,
+        branch: &str,
+        avoid_merged: bool,
+    ) -> Result<(Slot, slots::Reset)> {
+        let slot = self.open_slot(repo, index)?;
+        let token = self.gh.token();
         let branch = if avoid_merged {
             let b = slots::unmerged_branch(branch, |b| {
                 Ok((
@@ -1132,16 +1217,10 @@ impl Daemon {
         let key = History::key(issue.r());
         let mut watch = self.state.ci_watch()?;
         let asked = watch.asked.remove(&key);
-        if asked.is_some() {
-            self.state.save_ci_watch(&watch)?;
-        }
+        let was_asked = asked.is_some();
         let earlier = asked
             .filter(|a| Utc::now() - a.at < chrono::Duration::days(ASKED_RESUME_DAYS))
             .and_then(|a| Some((a.branch, watch.sessions.get(&key)?.clone())));
-        let index = match &earlier {
-            Some((_, conv)) if self.slot_free(&repo, conv.slot)? => conv.slot,
-            _ => self.free_slot(&repo)?,
-        };
         let branch = match &earlier {
             Some((b, _)) => b.clone(),
             None => slots::branch_name(
@@ -1151,7 +1230,12 @@ impl Daemon {
                 &issue.status.labels,
             ),
         };
-        let (slot, reset) = self.prepare_slot(&repo, index, &branch, true)?;
+        let old_slot = earlier.as_ref().map(|(_, conv)| conv.slot);
+        let (index, slot, reset) = self.acquire_slot(&repo, old_slot, &branch, true)?;
+        // Only now: without a slot, the next claim resumes it.
+        if was_asked {
+            self.state.save_ci_watch(&watch)?;
+        }
         let resumed = match &earlier {
             Some((_, conv)) if slot.dir != conv.dir => {
                 session::move_transcript(&conv.session_id, &conv.dir, &slot.dir)?
@@ -1262,15 +1346,6 @@ impl Daemon {
             }
         ));
         Ok(lock)
-    }
-
-    fn slot_free(&self, repo: &RepoConfig, index: usize) -> Result<bool> {
-        Ok(index <= repo.slots
-            && !self
-                .state
-                .locks()?
-                .iter()
-                .any(|l| l.repo.eq_ignore_ascii_case(&repo.name) && l.slot == index))
     }
 
     /// Interactive mode: tells each session whose question has waited
@@ -1591,9 +1666,8 @@ impl Daemon {
     }
 
     fn claim_epic_check(&self, epic: &IssueBrief, repo: &RepoConfig) -> Result<()> {
-        let index = self.free_slot(repo)?;
-        let (slot, reset) =
-            self.prepare_slot(repo, index, &format!("check/{}", epic.r.number), false)?;
+        let (index, slot, reset) =
+            self.acquire_slot(repo, None, &format!("check/{}", epic.r.number), false)?;
         let name = format!("{}-epic", epic.r.short());
         let template = session::load_template(&self.cfg, Kind::EpicCheck)?;
         let prompt = session::render_epic_check_prompt(
@@ -1836,8 +1910,7 @@ impl Daemon {
         prompt: impl FnOnce(&str, &ReviewedPr) -> String,
     ) -> Result<()> {
         let token = self.token_for(Kind::Review, repo)?;
-        let index = self.free_slot(repo)?;
-        let (slot, reset) = self.prepare_slot(repo, index, &pr.head_ref, false)?;
+        let (index, slot, reset) = self.acquire_slot(repo, None, &pr.head_ref, false)?;
         let name = format!("{}-review", subject.r.short());
         let review = ReviewedPr {
             pr: pr.r.clone(),
@@ -2122,7 +2195,7 @@ impl Daemon {
     }
 
     /// Resumes the conversation `conv` of `issue` for `wake`: in its old slot
-    /// when that is free, else in another one, with the transcript copied
+    /// when that is free and healthy, else in another one, with the transcript copied
     /// there.
     fn resume(
         &self,
@@ -2134,17 +2207,7 @@ impl Daemon {
     ) -> Result<()> {
         let r = issue.r();
         let what = wake.what(&pr.r);
-        let locks = self.state.locks()?;
-        let old_free = conv.slot <= repo.slots
-            && !locks
-                .iter()
-                .any(|l| l.repo.eq_ignore_ascii_case(&repo.name) && l.slot == conv.slot);
-        let index = if old_free {
-            conv.slot
-        } else {
-            self.free_slot(repo)?
-        };
-        let (slot, reset) = self.prepare_slot(repo, index, &pr.head_ref, false)?;
+        let (index, slot, reset) = self.acquire_slot(repo, Some(conv.slot), &pr.head_ref, false)?;
         let moved = slot.dir != conv.dir;
         let found = if moved {
             session::move_transcript(&conv.session_id, &conv.dir, &slot.dir)?
@@ -3088,6 +3151,16 @@ pub fn print_plan(plan: &Plan, locks: &[SlotLock]) {
     for n in &plan.notes {
         println!("note: {n}");
     }
+}
+
+/// The log line and alarm of a slot that is set aside.
+fn unhealthy_line(repo: &RepoConfig, u: &slot_health::UnhealthySlot) -> String {
+    format!(
+        "{} slot {}: preparing it failed, set aside until a check succeeds: {}",
+        repo.short(),
+        u.slot,
+        u.error
+    )
 }
 
 fn truncate(s: &str, n: usize) -> String {
