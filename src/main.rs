@@ -13,6 +13,7 @@ mod health;
 mod hook;
 mod model;
 mod overlay;
+mod panel;
 mod question;
 mod rollout;
 mod scheduler;
@@ -26,6 +27,8 @@ mod stats;
 mod time;
 mod tmux;
 mod tools;
+mod triage;
+mod triage_overlay;
 mod watch;
 
 use std::path::PathBuf;
@@ -84,7 +87,8 @@ enum Cmd {
         no_tokens: bool,
     },
     /// A live screen of the work and its slots, and of which issue holds which
-    /// others back. Reads issuewright's state; changes only what you answer.
+    /// others back. Reads issuewright's state; changes only what you
+    /// answer or decide there.
     Watch,
     /// Print the settings and environment a session in this repo's slot gets.
     ShowSession {

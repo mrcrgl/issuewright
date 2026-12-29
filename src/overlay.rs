@@ -10,7 +10,7 @@
 //! An action is picked first and sent with `Enter`, so a single key never
 //! changes anything on GitHub.
 
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 
 use anyhow::{Context as _, Result};
 use ratatui::Frame;
@@ -23,6 +23,7 @@ use ratatui::widgets::{Block, Clear, Paragraph};
 use crate::config::{Config, MergeMethod};
 use crate::github::{Gh, IssueDetails, Merged};
 use crate::model::*;
+use crate::panel::{ask, button, clean, dim, reply, wrap};
 use crate::question::{self, Question};
 
 /// What the screen knows about an issue that GitHub doesn't say.
@@ -135,29 +136,6 @@ pub enum Outcome {
     Done(String),
     /// Show this issue over this one.
     Open(IssueRef),
-}
-
-/// Runs `work` with issuewright's GitHub access on a thread.
-fn ask<T: Send + 'static>(
-    cfg: &Config,
-    work: impl FnOnce(&Gh) -> Result<T> + Send + 'static,
-) -> Receiver<Result<T>> {
-    let (tx, rx) = mpsc::channel();
-    let user = cfg.gh_user.clone();
-    std::thread::spawn(move || {
-        // Nobody listens once the overlay is closed.
-        let _ = tx.send(Gh::new(user.as_deref()).and_then(|gh| work(&gh)));
-    });
-    rx
-}
-
-/// The thread's reply, once it is there.
-fn reply<T>(rx: &Receiver<Result<T>>) -> Option<Result<T>> {
-    match rx.try_recv() {
-        Ok(r) => Some(r),
-        Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("asking GitHub crashed"))),
-    }
 }
 
 /// The buttons for what `d` is now, with what the screen knows: the
@@ -656,7 +634,7 @@ impl Overlay {
         let block = Block::bordered()
             .title(Line::from(vec![
                 Span::styled(format!(" {name} "), Style::new().bold()),
-                Span::raw(format!("{} ", self.title)),
+                Span::raw(format!("{} ", clean(&self.title))),
             ]))
             .border_style(if urgent {
                 Style::new().red()
@@ -944,9 +922,8 @@ fn button_lines(bs: &[Button], pick: Option<usize>, width: usize) -> Vec<Line<'s
     for (i, b) in bs.iter().enumerate() {
         let on = pick == Some(i);
         let style = match (&b.act, on) {
-            (_, true) => Style::new().black().on_yellow().bold(),
             (Act::Open(_), false) => Style::new().cyan().bold().bg(Color::Indexed(237)),
-            _ => Style::new().yellow().bold().bg(Color::Indexed(237)),
+            _ => button(on),
         };
         let key = b.key.unwrap_or(' ');
         for (j, l) in wrap(&b.label, width.saturating_sub(6))
@@ -991,42 +968,11 @@ fn centered(screen: Rect) -> Rect {
     }
 }
 
-fn dim() -> Style {
-    Style::new().fg(Color::DarkGray)
-}
-
-/// `text` in lines of at most `width` columns, broken at spaces where
-/// possible. Lines keep their indentation; a tab counts as four spaces.
-fn wrap(text: &str, width: usize) -> Vec<String> {
-    let columns = |s: &str| Span::raw(s).width();
-    let width = width.max(1);
-    let mut out = Vec::new();
-    for line in text.replace('\t', "    ").lines() {
-        let mut at = String::new();
-        for word in line.split_inclusive(' ') {
-            if !at.is_empty() && columns(&at) + columns(word.trim_end()) > width {
-                out.push(std::mem::take(&mut at).trim_end().to_string());
-            }
-            if columns(word.trim_end()) <= width {
-                at.push_str(word);
-                continue;
-            }
-            for c in word.chars() {
-                if !at.is_empty() && columns(&at) + columns(c.encode_utf8(&mut [0; 4])) > width {
-                    out.push(std::mem::take(&mut at));
-                }
-                at.push(c);
-            }
-        }
-        out.push(at.trim_end().to_string());
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::github::{Comment, PrDetails, SubIssue};
+    use std::sync::mpsc;
 
     const QUESTION: &str = "**Question:** Drop the field?\n- **A (recommended):** Yes, old clients break.\n\
                         - **B:** No, it stays.\n\n<details>\n<summary>Context</summary>\n\nNobody reads it.\n\n</details>";
@@ -1368,12 +1314,5 @@ mod tests {
         }
         let s = screen(&mut o);
         assert!(s.contains("The body.") && s.contains("[ B ]"), "{s}");
-    }
-
-    #[test]
-    fn wraps_at_spaces_and_breaks_long_words() {
-        assert_eq!(wrap("one two three", 8), ["one two", "three"]);
-        assert_eq!(wrap("a\n\n  b", 8), ["a", "", "  b"]);
-        assert_eq!(wrap("abcdefghij kl", 4), ["abcd", "efgh", "ij", "kl"]);
     }
 }

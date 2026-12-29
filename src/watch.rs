@@ -8,10 +8,16 @@
 //! Its Stats tab (`4`) shows throughput and efficiency per day, from the
 //! daemon's log and the slots' transcripts (see [`crate::stats`]).
 //!
-//! It reads only what the daemon writes (`status.json`, the slot locks, the
-//! log), the transcripts, and asks tmux which windows are alive. It calls
-//! GitHub only for the overlay that `Enter` opens on an issue: to show it,
-//! and to do what you pick there (see [`crate::overlay`]).
+//! Its Triage tab (`5`) lists the open issues nobody has decided on, to read
+//! them and release, park or close each (see [`crate::triage`]).
+//!
+//! The rest comes from what the daemon writes (`status.json`, the slot locks,
+//! the log), the transcripts, and tmux, which knows the windows alive. GitHub
+//! is called on threads of their own: every few minutes to load the Triage
+//! list, and for the overlays that `Enter` opens. Those write to GitHub, but
+//! only what you decide there: what you pick on an issue
+//! (see [`crate::overlay`]), and the label or the closing of an issue in
+//! Triage (see [`crate::triage_overlay`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -21,7 +27,7 @@ use anyhow::{Context, Result};
 use jiff::{SignedDuration, Timestamp};
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -31,12 +37,15 @@ use crate::config::Config;
 use crate::graph::{self, End, Stall};
 use crate::model::*;
 use crate::overlay::{self, Outcome, Overlay};
+use crate::panel::{clean, wrap};
 use crate::scheduler::Verdict;
 use crate::slot_health::{self, UnhealthySlot};
 use crate::state::{Kind, SlotLock, State, Status, Waiting};
 use crate::stats::{self, Day, Tokens};
 use crate::time;
 use crate::tmux;
+use crate::triage::{self, Decision, Undecided};
+use crate::triage_overlay;
 
 /// Sessions waiting for an answer, by lowercase repository and slot.
 type WaitingBySlot = BTreeMap<(String, usize), Waiting>;
@@ -179,6 +188,16 @@ impl View {
         s
     }
 
+    /// How many ready issues wait on an issue, directly or through others, for
+    /// those that hold any up.
+    fn frees(&self) -> BTreeMap<(String, u64), usize> {
+        self.stalls
+            .iter()
+            .filter(|s| !matches!(s.end, End::Rollout(..)))
+            .map(|s| (s.at.key(), s.held))
+            .collect()
+    }
+
     fn names(&self, rs: &[IssueRef], to: &IssueRef) -> String {
         rs.iter()
             .map(|r| self.rel(r, to))
@@ -292,21 +311,34 @@ impl Rows {
 }
 
 const PANES: [&str; 3] = ["Work", "Needs you", "Epics"];
+/// The Triage tab's list, after the live panes.
+const TRIAGE: usize = PANES.len();
+const LISTS: usize = PANES.len() + 1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Live,
+    Stats,
+    Triage,
+}
 
 #[derive(Default)]
 struct App {
-    /// The Stats tab instead of the live panes.
-    stats_tab: bool,
+    tab: Tab,
+    /// The live pane with the focus.
     focus: usize,
-    /// The selected issue of each pane.
-    sel: [Option<IssueRef>; PANES.len()],
-    scroll: [u16; PANES.len()],
-    /// Visible lines of each pane at the last draw.
-    height: [u16; PANES.len()],
+    /// The selected issue of each list.
+    sel: [Option<IssueRef>; LISTS],
+    scroll: [u16; LISTS],
+    /// Visible lines of each list at the last draw.
+    height: [u16; LISTS],
     message: Option<(String, Instant)>,
     /// The issues being looked at, over the live panes: the last one on
     /// top, the one below it shown again when it closes.
     overlays: Vec<Overlay>,
+    /// The undecided issue being read, over the Triage tab.
+    reading: Option<triage_overlay::Overlay>,
 }
 
 impl App {
@@ -324,6 +356,88 @@ impl App {
         if let Some(i) = rows.step(at, by) {
             self.sel[pane] = rows.targets[i].as_ref().map(|t| t.issue.clone());
         }
+    }
+
+    /// Moves the selection of list `i`, if `code` is a key for it.
+    fn move_by(&mut self, rows: &Rows, i: usize, code: KeyCode) {
+        let page = self.height[i].max(2) as isize - 1;
+        let by = match code {
+            KeyCode::Down | KeyCode::Char('j') => 1,
+            KeyCode::Up | KeyCode::Char('k') => -1,
+            KeyCode::PageDown | KeyCode::Char(' ') => page,
+            KeyCode::PageUp => -page,
+            KeyCode::Home | KeyCode::Char('g') => -10_000,
+            KeyCode::End | KeyCode::Char('G') => 10_000,
+            _ => return,
+        };
+        self.select(rows, i, by);
+    }
+
+    /// Goes to the tab or pane of a digit; the digit of the tab shown goes back
+    /// to the live panes. False when `code` is another key.
+    fn switch_tab(&mut self, code: KeyCode) -> bool {
+        let to = match code {
+            KeyCode::Char(c @ '1'..='3') => {
+                self.focus = c as usize - '1' as usize;
+                Tab::Live
+            }
+            KeyCode::Char('4') => Tab::Stats,
+            KeyCode::Char('5') => Tab::Triage,
+            KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab if self.tab != Tab::Live => Tab::Live,
+            _ => return false,
+        };
+        self.tab = if to == self.tab { Tab::Live } else { to };
+        true
+    }
+
+    /// Opens an undecided issue to read it.
+    fn read(&mut self, cfg: &Config, issue: &Undecided, frees: &BTreeMap<(String, u64), usize>) {
+        let held = frees.get(&issue.r.key()).copied().unwrap_or(0);
+        self.sel[TRIAGE] = Some(issue.r.clone());
+        self.reading = Some(triage_overlay::Overlay::open(cfg, issue, held));
+    }
+
+    /// Acts on what the overlay over the Triage tab came to: after a decision
+    /// or a skip, the next issue in `shown` opens. Returns the issue decided
+    /// on.
+    fn settle_triage(
+        &mut self,
+        cfg: &Config,
+        view: &View,
+        shown: &[&Undecided],
+        frees: &BTreeMap<(String, u64), usize>,
+        outcome: triage_overlay::Outcome,
+    ) -> Option<IssueRef> {
+        use triage_overlay::Outcome;
+        if outcome == Outcome::Stay {
+            return None;
+        }
+        let done = self.reading.take()?;
+        let did = match outcome {
+            Outcome::Stay | Outcome::Close => return None,
+            Outcome::Skip => None,
+            Outcome::Decided(d) => Some(format!(
+                "{} {}",
+                match d {
+                    Decision::Release => "released",
+                    Decision::Park => "parked",
+                    Decision::Close => "closed",
+                },
+                view.name(&done.issue)
+            )),
+        };
+        let next = done.next(shown);
+        if let Some(next) = next {
+            self.read(cfg, next, frees);
+        }
+        let end = next
+            .is_none()
+            .then(|| "that was the last issue in the list".to_string());
+        let message: Vec<String> = did.iter().cloned().chain(end).collect();
+        if !message.is_empty() {
+            self.say(message.join("; "));
+        }
+        did.map(|_| done.issue)
     }
 
     /// Shows `r` over the panes and any overlay open already.
@@ -369,7 +483,33 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
     let mut loaded = Instant::now();
     let mut app = App::default();
     let mut stats = StatsTab::default();
+    let mut list = triage::List::start(cfg);
     loop {
+        if loaded.elapsed() >= REFRESH {
+            view = View::load(cfg);
+            loaded = Instant::now();
+        }
+        list.poll();
+        if app.tab == Tab::Triage {
+            if triage_step(cfg, term, &view, &mut list, &mut app)? {
+                return Ok(());
+            }
+            continue;
+        }
+        let undecided = undecided_count(&list);
+        if app.tab == Tab::Stats {
+            stats.refresh(cfg);
+            term.draw(|f| draw_stats(f, &stats, &app, undecided))?;
+            let Some(k) = next_key()? else { continue };
+            match k.code {
+                _ if quits(&k) => return Ok(()),
+                KeyCode::Char('r') => stats.loaded = None,
+                code => {
+                    app.switch_tab(code);
+                }
+            }
+            continue;
+        }
         let work = work_items(cfg, &view);
         let asks = asks(cfg, &view);
         if let Some(outcome) = app.overlays.last_mut().map(Overlay::poll) {
@@ -380,97 +520,135 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
             needs_you_rows(&view, &asks),
             epic_rows(&view, &asks),
         ];
-        if app.stats_tab {
-            stats.refresh(cfg);
-            term.draw(|f| draw_stats(f, &stats, &app))?;
-        } else {
-            term.draw(|f| draw(f, cfg, &view, &work, &panes, &mut app))?;
-        }
-        if event::poll(Duration::from_millis(250))?
-            && let Event::Key(k) = event::read()?
-        {
-            if k.kind != KeyEventKind::Press {
-                continue;
-            }
-            if let Some(o) = app.overlays.last_mut() {
-                match k.code {
-                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(());
-                    }
-                    KeyCode::Char('o') if !o.typing() => {
-                        let issue = o.issue.clone();
-                        app.open_on_github(&issue);
-                    }
-                    _ => {
-                        let outcome = o.key(cfg, k);
-                        app.settle(cfg, &view, &work, &asks, outcome);
-                    }
-                }
-                continue;
-            }
-            let p = app.focus;
-            let page = app.height[p].max(2) as isize - 1;
-            if app.stats_tab {
-                match k.code {
-                    KeyCode::Char('q') => return Ok(()),
-                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(());
-                    }
-                    KeyCode::Char(c @ '1'..='3') => {
-                        app.stats_tab = false;
-                        app.focus = c as usize - '1' as usize;
-                    }
-                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('4') => {
-                        app.stats_tab = false
-                    }
-                    KeyCode::Char('r') => stats.loaded = None,
-                    _ => {}
-                }
-                continue;
-            }
+        term.draw(|f| draw(f, cfg, &view, &work, &panes, &mut app, undecided))?;
+        let Some(k) = next_key()? else { continue };
+        if let Some(o) = app.overlays.last_mut() {
             match k.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
-                    return Ok(());
+                _ if interrupts(&k) => return Ok(()),
+                KeyCode::Char('o') if !o.typing() => {
+                    let issue = o.issue.clone();
+                    app.open_on_github(&issue);
                 }
-                KeyCode::Tab => app.focus = (p + 1) % PANES.len(),
-                KeyCode::BackTab => app.focus = (p + PANES.len() - 1) % PANES.len(),
-                KeyCode::Char(c @ '1'..='3') => app.focus = c as usize - '1' as usize,
-                KeyCode::Char('4') => app.stats_tab = true,
-                KeyCode::Down | KeyCode::Char('j') => app.select(&panes[p], p, 1),
-                KeyCode::Up | KeyCode::Char('k') => app.select(&panes[p], p, -1),
-                KeyCode::PageDown | KeyCode::Char(' ') => app.select(&panes[p], p, page),
-                KeyCode::PageUp => app.select(&panes[p], p, -page),
-                KeyCode::Home | KeyCode::Char('g') => app.select(&panes[p], p, -10_000),
-                KeyCode::End | KeyCode::Char('G') => app.select(&panes[p], p, 10_000),
-                KeyCode::Enter => {
-                    if let Some(t) = app
-                        .selected(&panes[p], p)
-                        .and_then(|i| panes[p].targets[i].clone())
-                    {
-                        app.show(cfg, &view, &work, &asks, t.issue);
-                    }
+                _ => {
+                    let outcome = o.key(cfg, k);
+                    app.settle(cfg, &view, &work, &asks, outcome);
                 }
-                KeyCode::Char('o') => {
-                    if let Some(t) = app
-                        .selected(&panes[p], p)
-                        .and_then(|i| panes[p].targets[i].clone())
-                    {
-                        app.open_on_github(&t.issue);
-                    }
-                }
-                KeyCode::Char('r') => {
-                    view = View::load(cfg);
-                    loaded = Instant::now();
-                }
-                _ => {}
             }
+            continue;
         }
-        if loaded.elapsed() >= REFRESH {
-            view = View::load(cfg);
-            loaded = Instant::now();
+        let p = app.focus;
+        let target = |app: &App| {
+            app.selected(&panes[p], p)
+                .and_then(|i| panes[p].targets[i].clone())
+        };
+        match k.code {
+            _ if quits(&k) || k.code == KeyCode::Esc => return Ok(()),
+            KeyCode::Tab => app.focus = (p + 1) % PANES.len(),
+            KeyCode::BackTab => app.focus = (p + PANES.len() - 1) % PANES.len(),
+            KeyCode::Enter => {
+                if let Some(t) = target(&app) {
+                    app.show(cfg, &view, &work, &asks, t.issue);
+                }
+            }
+            KeyCode::Char('o') => {
+                if let Some(t) = target(&app) {
+                    app.open_on_github(&t.issue);
+                }
+            }
+            KeyCode::Char('r') => {
+                view = View::load(cfg);
+                loaded = Instant::now();
+            }
+            code => {
+                if !app.switch_tab(code) {
+                    app.move_by(&panes[p], p, code);
+                }
+            }
         }
     }
+}
+
+/// Draws the Triage tab and handles a key on it. True to quit.
+fn triage_step(
+    cfg: &Config,
+    term: &mut DefaultTerminal,
+    view: &View,
+    list: &mut triage::List,
+    app: &mut App,
+) -> Result<bool> {
+    let frees = view.frees();
+    let mut shown = list.issues();
+    triage::sort(&mut shown, &frees);
+    if let Some(o) = &mut app.reading {
+        o.follow(&shown);
+        let outcome = o.poll();
+        if let Some(r) = app.settle_triage(cfg, view, &shown, &frees, outcome) {
+            // Draw again without it.
+            list.decided(r);
+            return Ok(false);
+        }
+    }
+    let rows = triage_rows(view, list, &shown, &frees);
+    term.draw(|f| draw_triage(f, view, list, &rows, app))?;
+    let Some(k) = next_key()? else {
+        return Ok(false);
+    };
+    if let Some(o) = &mut app.reading {
+        match k.code {
+            _ if interrupts(&k) => return Ok(true),
+            KeyCode::Char('o') => {
+                let issue = o.issue.clone();
+                app.open_on_github(&issue);
+            }
+            _ => {
+                let outcome = o.key(cfg, k);
+                app.settle_triage(cfg, view, &shown, &frees, outcome);
+            }
+        }
+        return Ok(false);
+    }
+    let selected = app
+        .selected(&rows, TRIAGE)
+        .and_then(|i| shown.get(i).copied());
+    match k.code {
+        _ if quits(&k) => return Ok(true),
+        KeyCode::Enter => {
+            if let Some(i) = selected {
+                app.read(cfg, i, &frees);
+            }
+        }
+        KeyCode::Char('o') => {
+            if let Some(i) = selected {
+                app.open_on_github(&i.r);
+            }
+        }
+        KeyCode::Char('r') => list.reload(),
+        code => {
+            if !app.switch_tab(code) {
+                app.move_by(&rows, TRIAGE, code);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The key pressed within a quarter of a second, if any.
+fn next_key() -> Result<Option<KeyEvent>> {
+    if event::poll(Duration::from_millis(250))?
+        && let Event::Key(k) = event::read()?
+        && k.kind == KeyEventKind::Press
+    {
+        return Ok(Some(k));
+    }
+    Ok(None)
+}
+
+fn interrupts(k: &KeyEvent) -> bool {
+    k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)
+}
+
+fn quits(k: &KeyEvent) -> bool {
+    k.code == KeyCode::Char('q') || interrupts(k)
 }
 
 fn open_url(url: &str) -> Result<()> {
@@ -496,11 +674,12 @@ fn draw(
     work: &[Item],
     panes: &[Rows; PANES.len()],
     app: &mut App,
+    undecided: Option<usize>,
 ) {
     let slots: usize = cfg.repos.iter().map(|r| r.slots).sum();
     let most = (f.area().height / 3).max(16);
     let top = (panes[0].lines.len() as u16 + 2).min(most);
-    let header = header_lines(cfg, v, slots);
+    let header = header_lines(cfg, v, slots, undecided);
     let epics = (panes[2].lines.len().max(1) as u16 + 2).min(8);
     let [head, work_area, deps, epics, events, footer] = Layout::vertical([
         Constraint::Length(header.len() as u16),
@@ -533,7 +712,12 @@ fn draw(
             .block(Block::bordered().title(" Events ").border_style(dim())),
         events,
     );
-    footer_line(f, footer, app);
+    message_or(
+        f,
+        footer,
+        app,
+        "q quit · Tab/1-3 pane · 4 Stats tab · 5 Triage tab · ↑↓ jk PgUp PgDn g G select · Enter details and actions · o open on GitHub · r reload",
+    );
     if let Some(o) = app.overlays.last_mut() {
         let name = v.name(&o.issue);
         o.draw(f, &name);
@@ -550,7 +734,7 @@ fn pane(
     app: &mut App,
     i: usize,
 ) {
-    let focused = app.focus == i;
+    let focused = app.focus == i || i == TRIAGE;
     let inner = area.height.saturating_sub(2);
     app.height[i] = inner;
     let sel = app.selected(rows, i);
@@ -628,12 +812,17 @@ fn dim() -> Style {
     Style::new().fg(Color::DarkGray)
 }
 
-fn header_lines(cfg: &Config, v: &View, slots: usize) -> Vec<Line<'static>> {
+fn header_lines(
+    cfg: &Config,
+    v: &View,
+    slots: usize,
+    undecided: Option<usize>,
+) -> Vec<Line<'static>> {
     let mut spans = vec![
         Span::styled("issuewright", Style::new().bold()),
         "  ".into(),
     ];
-    spans.extend(tabs(false));
+    spans.extend(tabs(Tab::Live, undecided));
     match v.status.last_poll {
         Some(t) => {
             let late = (Timestamp::now() - t).as_secs() > (cfg.poll_interval_secs * 3 + 30) as i64;
@@ -1159,12 +1348,8 @@ struct Ask {
 /// won't move on its own.
 fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
     let mut out: Vec<Ask> = Vec::new();
-    let frees = |r: &IssueRef| {
-        v.stalls
-            .iter()
-            .find(|s| s.at.key() == r.key() && !matches!(s.end, End::Rollout(..)))
-            .map_or(0, |s| s.held)
-    };
+    let held = v.frees();
+    let frees = |r: &IssueRef| held.get(&r.key()).copied().unwrap_or(0);
     for l in &v.locks {
         if let Some(w) = v.waiting_of(l) {
             out.push(Ask {
@@ -1692,21 +1877,139 @@ fn stats_table(
         .block(Block::bordered().title(title).border_style(dim()))
 }
 
-/// The tab bar: the live panes or the Stats tab.
-fn tabs(stats: bool) -> Vec<Span<'static>> {
-    let tab = |name: &'static str, on: bool| {
-        if on {
-            Span::styled(name, Style::new().black().on_cyan().bold())
+/// The tab bar, with the number of undecided issues once it's known.
+fn tabs(at: Tab, undecided: Option<usize>) -> Vec<Span<'static>> {
+    let tab = |name: String, this: Tab| {
+        let style = if at == this {
+            Style::new().black().on_cyan().bold()
         } else {
-            Span::styled(name, dim())
-        }
+            dim()
+        };
+        Span::styled(name, style)
     };
+    let count = undecided.map(|n| format!("({n}) ")).unwrap_or_default();
     vec![
-        tab(" Live 1-3 ", !stats),
+        tab(" Live 1-3 ".into(), Tab::Live),
         " ".into(),
-        tab(" Stats 4 ", stats),
+        tab(" Stats 4 ".into(), Tab::Stats),
+        " ".into(),
+        tab(format!(" Triage 5 {count}"), Tab::Triage),
         "  ".into(),
     ]
+}
+
+/// How many issues nobody has decided on, unknown until the first load is over.
+fn undecided_count(list: &triage::List) -> Option<usize> {
+    list.loaded_at.map(|_| list.issues().len())
+}
+
+/// One line per undecided issue: name, priority, age, what it frees, title.
+fn triage_rows(
+    v: &View,
+    list: &triage::List,
+    shown: &[&Undecided],
+    frees: &BTreeMap<(String, u64), usize>,
+) -> Rows {
+    let mut out = Rows::default();
+    let w = shown
+        .iter()
+        .map(|i| v.name(&i.r).chars().count().min(NAME_MAX))
+        .max()
+        .unwrap_or(0);
+    for i in shown {
+        let priority = match i.priority {
+            p @ 0..=4 => format!("P{p}"),
+            _ => "–".into(),
+        };
+        let style = match i.priority {
+            0 | 1 => Style::new().red().bold(),
+            2 => Style::new().yellow(),
+            _ => dim(),
+        };
+        let held = match frees.get(&i.r.key()) {
+            Some(n) if *n > 0 => format!("frees {n}  "),
+            _ => String::new(),
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!("{:<w$} ", clip(&v.name(&i.r), NAME_MAX)),
+                Style::new().bold(),
+            ),
+            Span::styled(format!("{priority:<2} "), style),
+            Span::styled(format!("{:>6}  ", ago(i.created_at)), dim()),
+            Span::styled(held, Style::new().green().bold()),
+            Span::raw(clean(&i.title)),
+        ]);
+        out.push(line, target(&i.r));
+    }
+    if out.lines.is_empty() {
+        let why = match (list.loaded_at, list.loading) {
+            (_, Some(_)) => "loading…",
+            (Some(_), None) if list.errors().is_empty() => "Nothing to decide.",
+            (Some(_), None) => "Nothing to decide in the repositories that could be read.",
+            (None, None) => "Not loaded; r tries again.",
+        };
+        out.push(Line::styled(why, dim()), None);
+    }
+    out
+}
+
+/// When the list was last loaded, how far a running load is, and what couldn't
+/// be read.
+fn triage_status(list: &triage::List, width: usize) -> Vec<Line<'static>> {
+    /// Errors shown, and lines of each; the rest of the errors are counted.
+    const MOST: usize = 3;
+    const LINES: usize = 2;
+    let mut state = match list.loaded_at {
+        Some(t) => format!("loaded {} ago", ago(t)),
+        None => "not loaded yet".into(),
+    };
+    match list.loading {
+        Some((_, 0)) => state.push_str(" · loading…"),
+        Some((read, all)) => state.push_str(&format!(" · loading, {read} of {all} repositories")),
+        None => {}
+    }
+    let mut out = vec![Line::styled(state, dim())];
+    let errors = list.errors();
+    let red = Style::new().red();
+    for e in errors.iter().take(MOST) {
+        let e = e.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lines = wrap(&format!("couldn't read {e}"), width);
+        out.extend(lines.into_iter().take(LINES).map(|l| Line::styled(l, red)));
+    }
+    if errors.len() > MOST {
+        let more = format!("and {} more", errors.len() - MOST);
+        out.push(Line::styled(more, red));
+    }
+    out
+}
+
+fn draw_triage(f: &mut Frame, v: &View, list: &triage::List, rows: &Rows, app: &mut App) {
+    let count = undecided_count(list);
+    let mut head = vec![
+        Span::styled("issuewright", Style::new().bold()),
+        "  ".into(),
+    ];
+    head.extend(tabs(Tab::Triage, count));
+    let mut header = vec![Line::from(head)];
+    header.extend(triage_status(list, f.area().width as usize));
+    let [top, body, footer] = Layout::vertical([
+        Constraint::Length(header.len() as u16),
+        Constraint::Min(5),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    let width = top.width as usize;
+    let header: Vec<Line> = header.iter().map(|l| fit(l, width)).collect();
+    f.render_widget(Paragraph::new(header), top);
+    let listed = rows.targets.iter().flatten().count();
+    let title = vec![format!(" 5 Triage  {listed} undecided ").into()];
+    pane(f, body, title, vec![], rows, app, TRIAGE);
+    let hint = "Enter read and decide · o GitHub · r reload · ↑↓ select · Esc back · q quit";
+    message_or(f, footer, app, hint);
+    if let Some(o) = &mut app.reading {
+        o.draw(f, |r| v.name(r));
+    }
 }
 
 /// Days the chart shows: as many as fit, at most the last 30.
@@ -1715,7 +2018,7 @@ fn chart_days(width: u16) -> usize {
     ((width.saturating_sub(2)) / 13).clamp(1, 30) as usize
 }
 
-fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App) {
+fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App, undecided: Option<usize>) {
     let [head, chart, table, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(12),
@@ -1728,7 +2031,7 @@ fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App) {
         Span::styled("issuewright", Style::new().bold()),
         "  ".into(),
     ];
-    head_spans.extend(tabs(true));
+    head_spans.extend(tabs(Tab::Stats, undecided));
     let mut head_lines = vec![Line::from(
         [
             head_spans,
@@ -1799,27 +2102,21 @@ fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App) {
     ] {
         f.render_widget(stats_table(header, rows, title), area);
     }
-    let line = match &app.message {
-        Some((m, at)) if at.elapsed() < Duration::from_secs(6) => {
-            Line::styled(m.clone(), Style::new().yellow())
-        }
-        _ => Line::styled(
-            "q quit · 1-3 or Esc back to the live panes · r reload · lead: first claim to approval · CI: to CI until green or red, queue included",
-            dim(),
-        ),
-    };
-    f.render_widget(Paragraph::new(line), footer);
+    message_or(
+        f,
+        footer,
+        app,
+        "q quit · 1-3 or Esc back to the live panes · r reload · lead: first claim to approval · CI: to CI until green or red, queue included",
+    );
 }
 
-fn footer_line(f: &mut Frame, area: Rect, app: &App) {
+/// The last message while it's fresh, else the keys.
+fn message_or(f: &mut Frame, area: Rect, app: &App, keys: &'static str) {
     let line = match &app.message {
         Some((m, at)) if at.elapsed() < Duration::from_secs(6) => {
             Line::styled(m.clone(), Style::new().yellow())
         }
-        _ => Line::styled(
-            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter details and actions · o open on GitHub · r reload",
-            dim(),
-        ),
+        _ => Line::styled(keys, dim()),
     };
     f.render_widget(Paragraph::new(line), area);
 }
@@ -1976,7 +2273,7 @@ mod tests {
         ];
         let backend = ratatui::backend::TestBackend::new(80, 36);
         let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|f| draw(f, &cfg, &v, &work, &panes, &mut App::default()))
+        term.draw(|f| draw(f, &cfg, &v, &work, &panes, &mut App::default(), Some(3)))
             .unwrap();
         let screen = term.backend().to_string();
         let line = |what: &str| {
@@ -2352,11 +2649,84 @@ hint: a continuation line
         ];
         let backend = ratatui::backend::TestBackend::new(120, 36);
         let mut term = ratatui::Terminal::new(backend).unwrap();
-        term.draw(|f| draw(f, &cfg, &v, &work, &panes, &mut App::default()))
+        term.draw(|f| draw(f, &cfg, &v, &work, &panes, &mut App::default(), Some(3)))
             .unwrap();
         let screen = term.backend().to_string();
         for want in ["2 Needs you", "3 Epics  1", "1/4 sub-issues done", "Events"] {
             assert!(screen.contains(want), "{want} not in\n{screen}");
         }
+    }
+
+    #[test]
+    fn half_a_screen_shows_the_triage_list() {
+        let issue = |number, priority, title: &str| Undecided {
+            r: IssueRef::new("o/a", number),
+            title: title.into(),
+            priority,
+            created_at: Timestamp::now() - SignedDuration::from_hours(72),
+        };
+        let mut blocker = node(7, "", None, &[]);
+        blocker.labels.clear();
+        let v = view(Status {
+            graph: vec![blocker, node(8, READY, None, &[7])],
+            ..Status::default()
+        });
+        let mut list = triage::List::loaded(
+            vec![
+                issue(5, 1, "Urgent \x1b[31mred"),
+                issue(6, 5, &"word ".repeat(40)),
+                issue(7, 5, "Holds one up"),
+            ],
+            &[("o/b", "HTTP 502\ntry later")],
+        );
+        let frees = v.frees();
+        let mut shown = list.issues();
+        triage::sort(&mut shown, &frees);
+        let rows = triage_rows(&v, &list, &shown, &frees);
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        let mut app = App::default();
+        term.draw(|f| draw_triage(f, &v, &list, &rows, &mut app))
+            .unwrap();
+        let screen = term.backend().to_string();
+        for want in [
+            "Triage 5 (3)",
+            "loaded 0s ago",
+            "couldn't read o/b: HTTP 502 try later",
+            "5 Triage  3 undecided",
+            "a#7 –      3d  frees 1  Holds one up",
+            "a#5 P1     3d  Urgent red",
+            "…│",
+        ] {
+            assert!(screen.contains(want), "{want} not in\n{screen}");
+        }
+        assert!(screen.find("a#7") < screen.find("a#5"), "{screen}");
+
+        list.reload();
+        assert!(
+            triage_status(&list, 80)[0]
+                .to_string()
+                .ends_with("loading…")
+        );
+    }
+
+    #[test]
+    fn digits_switch_tabs_and_back() {
+        let mut app = App::default();
+        for (key, tab) in [
+            ('5', Tab::Triage),
+            ('4', Tab::Stats),
+            ('4', Tab::Live),
+            ('5', Tab::Triage),
+            ('2', Tab::Live),
+        ] {
+            assert!(app.switch_tab(KeyCode::Char(key)));
+            assert_eq!(app.tab, tab);
+        }
+        assert_eq!(app.focus, 1);
+        assert!(!app.switch_tab(KeyCode::Tab));
+        app.tab = Tab::Triage;
+        assert!(app.switch_tab(KeyCode::Esc));
+        assert_eq!(app.tab, Tab::Live);
     }
 }
