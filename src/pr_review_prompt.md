@@ -20,7 +20,7 @@ How to review:
      2. `gh api -X POST repos/{repo}/issues/{pr_number}/labels -f 'labels[]=dispatch:approved'`.
      issuewright merges only when your approving review is on exactly `{head_sha}`.
    - Don't merge it: for any real defect, for anything the description promises but the diff doesn't do, for anything that needs production, and whenever you are unsure:
-     1. `gh pr review {pr_number} --repo {repo} --request-changes --body-file -` with the findings and what has to change.
+     1. `gh pr review {pr_number} --repo {repo} --request-changes --body-file -` with the findings and what has to change. If a person has to decide something, also comment that question on the PR, in the form your system prompt gives.
      2. `gh api -X POST repos/{repo}/issues/{pr_number}/labels -f 'labels[]=dispatch:needs-input'`, then `gh api -X DELETE repos/{repo}/issues/{pr_number}/labels/dispatch:review`.
 6. Never run anything against production. You have no production credentials, and the sandbox blocks credential files and most network access on purpose.
 7. Use subagents sparingly; they run on a smaller model.

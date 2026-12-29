@@ -96,7 +96,7 @@ pub struct CiWatch {
     /// When issuewright first saw each issue at `dispatch:ci` with its PR at
     /// this head commit.
     pub seen: BTreeMap<String, CiSeen>,
-    /// Issues whose session moved its unanswered question to GitHub; the
+    /// Issues whose session handed them to you, with a question; the
     /// next claim resumes that conversation.
     #[serde(default)]
     pub asked: BTreeMap<String, Asked>,

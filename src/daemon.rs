@@ -538,6 +538,19 @@ impl Daemon {
                     ),
                 )?;
             } else {
+                // Read anew: the session sets the label right before it exits.
+                if lock.kind == Kind::Implement {
+                    match self.gh.state_and_labels(&lock.issue) {
+                        Ok(Some((true, labels))) if has_label(&labels, NEEDS_INPUT) => {
+                            self.remember_question(&lock)?;
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.error(&format!(
+                            "{}: reading its labels failed, so an answer starts a fresh session: {e:#}",
+                            lock.name
+                        )),
+                    }
+                }
                 self.log(&format!(
                     "{}: session ended, slot {} of {} is free",
                     lock.name, lock.slot, lock.repo
@@ -995,14 +1008,14 @@ impl Daemon {
             gh_config: Some(slot.gh_config.clone()),
         })?;
         env.insert(crate::tools::KEY_ENV.into(), key);
-        let system = (kind == Kind::Implement).then(|| crate::tools::system_prompt(&issuewright));
+        let system = system_prompt(kind, &issuewright);
         let argv = session::interactive_argv(
             &self.claude,
             &env,
             session::model_effort(repo, kind),
             (name, &l.start),
             &settings_path,
-            (prompt, system.as_deref()),
+            (prompt, Some(&system)),
             session::permission_mode(&self.cfg, repo),
         );
         tmux::new_window(&self.cfg.tmux_session, name, &slot.dir, &argv)
@@ -1210,15 +1223,7 @@ impl Daemon {
             w.nudged_at = Some(now);
             self.state.set_waiting(&lock.repo, lock.slot, &w)?;
             if lock.kind == Kind::Implement {
-                let mut cw = self.state.ci_watch()?;
-                cw.asked.insert(
-                    History::key(&lock.issue),
-                    Asked {
-                        at: now,
-                        branch: lock.branch.clone(),
-                    },
-                );
-                self.state.save_ci_watch(&cw)?;
+                self.remember_question(&lock)?;
             }
             self.log(&format!(
                 "{}: no answer for {} min, told it to move its question to GitHub",
@@ -1227,6 +1232,20 @@ impl Daemon {
             ));
         }
         Ok(())
+    }
+
+    /// Remembers that the session of `lock` handed its issue to you, so the
+    /// issue's next claim resumes that conversation.
+    fn remember_question(&self, lock: &SlotLock) -> Result<()> {
+        let mut cw = self.state.ci_watch()?;
+        cw.asked.insert(
+            History::key(&lock.issue),
+            Asked {
+                at: Utc::now(),
+                branch: lock.branch.clone(),
+            },
+        );
+        self.state.save_ci_watch(&cw)
     }
 
     /// When the session of `lock` last got input, from its transcript.
@@ -1987,7 +2006,6 @@ impl Daemon {
         let moved_from = moved.then_some(conv.dir.as_path());
         let prompt = match wake {
             Wake::CiFailed(checks) => session::render_ci_failed_prompt(&session::CiFailedVars {
-                mode: self.opts.mode,
                 repo: &r.repo,
                 number: r.number,
                 pr: &pr.r,
@@ -1999,7 +2017,6 @@ impl Daemon {
             }),
             Wake::Conflicts { head_sha, approved } => {
                 session::render_rebase_prompt(&session::RebaseVars {
-                    mode: self.opts.mode,
                     repo: &r.repo,
                     number: r.number,
                     pr: &pr.r,
@@ -2013,7 +2030,6 @@ impl Daemon {
             }
             Wake::ChangesRequested { head_sha, round } => {
                 session::render_changes_requested_prompt(&session::ChangesRequestedVars {
-                    mode: self.opts.mode,
                     repo: &r.repo,
                     number: r.number,
                     pr: &pr.r,
@@ -2604,6 +2620,20 @@ pub fn epic_fingerprint(b: &IssueBrief, blockers: &[(IssueRef, bool)]) -> String
 /// rather than started afresh.
 const ASKED_RESUME_DAYS: i64 = 7;
 
+/// What issuewright appends to the system prompt of a session of `kind`: when
+/// and how to ask you, and for implementing sessions the commands issuewright
+/// gives them.
+fn system_prompt(kind: Kind, issuewright: &str) -> String {
+    let questions = session::QUESTIONS.trim_end();
+    match kind {
+        Kind::Implement => format!(
+            "{questions}\n\n{}",
+            crate::tools::system_prompt(issuewright)
+        ),
+        Kind::Review | Kind::EpicCheck => questions.to_string(),
+    }
+}
+
 /// What issuewright types into a session whose question went unanswered. One line:
 /// tmux submits it with Enter.
 fn question_handoff(l: &SlotLock, timeout: u64) -> String {
@@ -2615,17 +2645,17 @@ fn question_handoff(l: &SlotLock, timeout: u64) -> String {
     match l.kind {
         Kind::Implement => format!(
             "{ask} If you have changes worth keeping, commit them and push them to `{}` with a plain `git push`. Then \
-             write the question as a comment on {s}, with everything needed to answer it without this conversation, \
+             write the question as a comment on {s}, in the form your system prompt gives, \
              and set `{NEEDS_INPUT}` (removing `{RUNNING}`). Then stop. When the issue is released again with \
              `{READY}`, issuewright resumes this conversation.",
             l.branch
         ),
         Kind::Review => format!(
-            "{ask} Write the question as a comment on {s}, with everything needed to answer it, swap `{REVIEW}` for \
+            "{ask} Write the question as a comment on {s}, in the form your system prompt gives, swap `{REVIEW}` for \
              `{NEEDS_INPUT}`, and stop. Don't approve."
         ),
         Kind::EpicCheck => format!(
-            "{ask} Write the question as a comment on {s}, with everything needed to answer it, set `{NEEDS_INPUT}` \
+            "{ask} Write the question as a comment on {s}, in the form your system prompt gives, set `{NEEDS_INPUT}` \
              (removing `{RUNNING}`), and stop."
         ),
     }
@@ -2949,6 +2979,18 @@ mod tests {
         }
         let m = question_handoff(&lock(Kind::Implement), 900);
         assert!(m.contains("git push") && m.contains("feat/7-t") && m.contains(READY));
+    }
+
+    #[test]
+    fn every_session_learns_when_and_how_to_ask() {
+        for kind in [Kind::Implement, Kind::Review, Kind::EpicCheck] {
+            let p = system_prompt(kind, "/bin/issuewright");
+            assert!(p.contains("- **A (recommended):**"), "{p}");
+            assert_eq!(
+                p.contains("/bin/issuewright session rebase"),
+                kind == Kind::Implement
+            );
+        }
     }
 
     fn lock(kind: Kind) -> SlotLock {

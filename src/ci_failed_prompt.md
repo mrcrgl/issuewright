@@ -11,7 +11,4 @@ You are in `{dir}` on branch `{branch}`, at the head you pushed.{moved_note}
 
 If the failure isn't caused by your change and a re-run can clear it (a runner that crashed or ran out of disk, a flaky test, a network timeout), re-run the failed jobs with issuewright's `session rerun-ci <run-id>` command (your system prompt names it). Comment on the issue which check failed, why it isn't your change, and that you re-ran it. Then hand the PR back to CI as in step 3, and stop.
 
-If this was the third red round, or the failure isn't caused by your change and a re-run won't clear it (it fails on the default branch too, or `rerun-ci` refused), don't fix it. Comment the failing check and what you found on the issue. Then, this session runs in {mode} mode:
-
-- interactive: tell the user here what failed and what you need, and wait for the answer. They may answer from the terminal or the Claude app, or run commands here themselves. If nobody answers in time, issuewright tells you to move the question to GitHub.
-- unattended: set `dispatch:needs-input` (removing `dispatch:running`), and stop.
+If this was the third red round, or the failure isn't caused by your change and a re-run won't clear it (it fails on the default branch too, or `rerun-ci` refused), don't fix it. Ask how to go on, with the failing check and what you found as the context: write the question as a comment on the issue, in the form your system prompt gives. Then set `dispatch:needs-input` (removing `dispatch:running`), and stop. issuewright resumes you once it is answered.
