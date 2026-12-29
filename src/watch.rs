@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Local, Utc};
+use jiff::{SignedDuration, Timestamp};
 use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -29,6 +29,7 @@ use crate::graph::{self, End, Stall};
 use crate::model::*;
 use crate::state::{Kind, SlotLock, State, Status, Waiting};
 use crate::stats::{self, Day, Tokens};
+use crate::time;
 use crate::tmux;
 
 /// Sessions waiting for an answer, by lowercase repository and slot.
@@ -36,7 +37,7 @@ type WaitingBySlot = BTreeMap<(String, usize), Waiting>;
 
 /// Tokens per local day, once the background thread has read the
 /// transcripts.
-type SharedTokens = Arc<Mutex<Option<BTreeMap<chrono::NaiveDate, Tokens>>>>;
+type SharedTokens = Arc<Mutex<Option<BTreeMap<jiff::civil::Date, Tokens>>>>;
 
 const REFRESH: Duration = Duration::from_secs(2);
 /// Lines of the events pane.
@@ -53,7 +54,7 @@ struct View {
     waiting: WaitingBySlot,
     question_timeout: u64,
     /// issuewright's log lines, oldest first, each with its time.
-    log: Vec<(DateTime<Utc>, String)>,
+    log: Vec<(Timestamp, String)>,
     /// What all configured repository names start with, up to a `-`, left
     /// out when naming issues: `acme-api#12` reads `api#12`.
     prefix: String,
@@ -129,11 +130,7 @@ impl View {
     }
 
     /// The newest log line about `r` that `want` accepts, with its time.
-    fn last_event_of(
-        &self,
-        r: &IssueRef,
-        want: impl Fn(stats::Kind) -> bool,
-    ) -> Option<DateTime<Utc>> {
+    fn last_event_of(&self, r: &IssueRef, want: impl Fn(stats::Kind) -> bool) -> Option<Timestamp> {
         let key = format!(
             "{}#{}",
             r.repo.rsplit('/').next().unwrap_or(&r.repo),
@@ -146,7 +143,7 @@ impl View {
     }
 
     /// When the log last said something about `r`.
-    fn last_event(&self, r: &IssueRef) -> Option<DateTime<Utc>> {
+    fn last_event(&self, r: &IssueRef) -> Option<Timestamp> {
         self.last_event_of(r, |_| true)
     }
 
@@ -156,10 +153,10 @@ impl View {
 
     /// Log lines from today, local time.
     fn today(&self) -> impl Iterator<Item = &str> {
-        let today = Local::now().date_naive();
+        let today = time::today();
         self.log
             .iter()
-            .filter(move |(t, _)| t.with_timezone(&Local).date_naive() == today)
+            .filter(move |(t, _)| time::local_date(*t) == today)
             .map(|(_, l)| l.as_str())
     }
 
@@ -209,7 +206,7 @@ fn clip(name: &str, max: usize) -> String {
 
 /// The log's last lines with their time, skipping lines without one (the
 /// continuation of a multi-line message).
-fn read_log(path: &std::path::Path) -> Vec<(DateTime<Utc>, String)> {
+fn read_log(path: &std::path::Path) -> Vec<(Timestamp, String)> {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else {
         return vec![];
@@ -221,7 +218,7 @@ fn read_log(path: &std::path::Path) -> Vec<(DateTime<Utc>, String)> {
     parse_log(&String::from_utf8_lossy(&buf))
 }
 
-fn parse_log(text: &str) -> Vec<(DateTime<Utc>, String)> {
+fn parse_log(text: &str) -> Vec<(Timestamp, String)> {
     stats::parse_log(text)
 }
 
@@ -551,8 +548,8 @@ fn pane(
     );
 }
 
-fn ago(t: DateTime<Utc>) -> String {
-    let s = (Utc::now() - t).num_seconds().max(0);
+fn ago(t: Timestamp) -> String {
+    let s = (Timestamp::now() - t).as_secs().max(0);
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m", s / 60),
@@ -573,7 +570,7 @@ fn header_lines(cfg: &Config, v: &View, slots: usize) -> Vec<Line<'static>> {
     spans.extend(tabs(false));
     match v.status.last_poll {
         Some(t) => {
-            let late = (Utc::now() - t).num_seconds() > (cfg.poll_interval_secs * 3 + 30) as i64;
+            let late = (Timestamp::now() - t).as_secs() > (cfg.poll_interval_secs * 3 + 30) as i64;
             let style = if late {
                 Style::new().red().bold()
             } else {
@@ -614,7 +611,7 @@ fn header_lines(cfg: &Config, v: &View, slots: usize) -> Vec<Line<'static>> {
     }
     for a in v.status.alarms.iter().take(3) {
         out.push(Line::styled(
-            format!("alarm: {}", a.summary(Utc::now())),
+            format!("alarm: {}", a.summary(Timestamp::now())),
             Style::new().red().bold(),
         ));
     }
@@ -704,7 +701,7 @@ fn today_line(v: &View, cap: usize) -> Line<'static> {
     spans.extend(n(t.approved, "approved", Style::new().green()));
     spans.extend(n(t.closed, "closed", Style::new().green()));
     spans.extend(n(t.to_you, "to you", Style::new().yellow()));
-    let spark = sparkline(&v.status.usage, cap, Utc::now(), 48);
+    let spark = sparkline(&v.status.usage, cap, Timestamp::now(), 48);
     if !spark.is_empty() {
         spans.push(Span::styled("   slots, 24h ", dim()));
         spans.push(Span::styled(spark, Style::new().cyan()));
@@ -715,20 +712,15 @@ fn today_line(v: &View, cap: usize) -> Line<'static> {
 /// The peak of busy slots per half hour over the last day, as block
 /// characters scaled to `cap`; `width` characters, oldest first. Empty without
 /// samples.
-fn sparkline(
-    usage: &[crate::state::Usage],
-    cap: usize,
-    now: DateTime<Utc>,
-    width: usize,
-) -> String {
+fn sparkline(usage: &[crate::state::Usage], cap: usize, now: Timestamp, width: usize) -> String {
     const BARS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     if usage.is_empty() {
         return String::new();
     }
-    let span = chrono::Duration::days(1).num_seconds();
+    let span = SignedDuration::from_hours(24).as_secs();
     let mut peaks = vec![None::<usize>; width];
     for u in usage {
-        let age = (now - u.at).num_seconds();
+        let age = (now - u.at).as_secs();
         if !(0..span).contains(&age) {
             continue;
         }
@@ -783,10 +775,10 @@ fn session_rows(cfg: &Config, v: &View) -> Rows {
             let note = match w.nudged_at {
                 Some(_) => "moving it to GitHub ".to_string(),
                 None if v.question_timeout > 0 => {
-                    let left = v.question_timeout as i64 - (Utc::now() - w.since).num_seconds();
+                    let left = v.question_timeout as i64 - (Timestamp::now() - w.since).as_secs();
                     format!(
                         "GitHub in {} ",
-                        ago(Utc::now() - chrono::Duration::seconds(left.max(0)))
+                        ago(Timestamp::now() - SignedDuration::from_secs(left.max(0)))
                     )
                 }
                 None => String::new(),
@@ -957,7 +949,7 @@ struct Ask {
     issue: IssueRef,
     /// Ready issues that wait on it, directly or through others.
     frees: usize,
-    since: Option<DateTime<Utc>>,
+    since: Option<Timestamp>,
     what: String,
     window: Option<String>,
 }
@@ -1127,10 +1119,7 @@ fn event_lines(v: &View) -> Vec<Line<'static>> {
         .iter()
         .map(|(t, l)| {
             Line::from(vec![
-                Span::styled(
-                    format!("{} ", t.with_timezone(&Local).format("%H:%M")),
-                    dim(),
-                ),
+                Span::styled(format!("{} ", time::local_hm(*t)), dim()),
                 Span::styled(v.shorten(l), event_style(l)),
             ])
         })
@@ -1197,7 +1186,7 @@ impl StatsTab {
         if fresh && (had_tokens || tokens.is_none()) {
             return;
         }
-        let mut days = stats::days(&stats::read_log(cfg), Local::now().date_naive());
+        let mut days = stats::days(&stats::read_log(cfg), time::today());
         if let Ok(h) = crate::state::State::open(cfg.state_dir()).and_then(|s| s.backlog()) {
             stats::add_backlog(&mut days, &h);
         }
@@ -1337,7 +1326,7 @@ fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App) {
                 bar(d.approved, Color::Green),
                 bar(d.ci_red, Color::Yellow),
             ])
-            .label(Line::from(d.date.format("%m-%d").to_string()).centered()),
+            .label(Line::from(d.date.strftime("%m-%d").to_string()).centered()),
         );
     }
     f.render_widget(bars, chart);
@@ -1413,9 +1402,9 @@ hint: a continuation line
 
     #[test]
     fn sparkline_shows_half_hour_peaks_scaled_to_the_slots() {
-        let now: DateTime<Utc> = "2026-11-22T12:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-11-22T12:00:00Z".parse().unwrap();
         let u = |mins: i64, busy| crate::state::Usage {
-            at: now - chrono::Duration::minutes(mins),
+            at: now - SignedDuration::from_mins(mins),
             busy,
         };
         let s = sparkline(&[u(70, 1), u(40, 2), u(10, 4), u(5, 3)], 4, now, 48);

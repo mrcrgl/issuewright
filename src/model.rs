@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 pub const READY: &str = "dispatch:ready";
@@ -86,8 +86,8 @@ pub struct IssueStatus {
     pub title: String,
     pub state: IssueState,
     pub labels: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub closed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub closed_at: Option<Timestamp>,
     /// A merged pull request that closes this issue and targets its
     /// repository's default branch.
     pub merged_pr: Option<IssueRef>,

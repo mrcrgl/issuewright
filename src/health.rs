@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// An error that showed up in consecutive polls.
@@ -17,7 +17,7 @@ pub struct Alarm {
     /// How many log lines of this kind the latest poll had, such as one per
     /// issue it failed for.
     pub lines: usize,
-    pub since: DateTime<Utc>,
+    pub since: Timestamp,
     pub polls: u32,
 }
 
@@ -39,7 +39,7 @@ impl Alarms {
     /// Takes the errors of one poll. An error kind seen in `after`
     /// consecutive polls raises an alarm, once; it clears in the first poll
     /// without it.
-    pub fn observe(&mut self, errors: &[String], now: DateTime<Utc>, after: u32) -> Vec<Event> {
+    pub fn observe(&mut self, errors: &[String], now: Timestamp, after: u32) -> Vec<Event> {
         let mut seen: BTreeMap<String, (&String, usize)> = BTreeMap::new();
         for e in errors {
             let s = seen.entry(signature(e)).or_insert((e, 0));
@@ -90,8 +90,8 @@ impl Alarms {
 
 impl Alarm {
     /// One line for a notification: how long, and the message.
-    pub fn summary(&self, now: DateTime<Utc>) -> String {
-        let mins = (now - self.since).num_minutes();
+    pub fn summary(&self, now: Timestamp) -> String {
+        let mins = (now - self.since).as_mins();
         let more = if self.lines > 1 {
             format!(" ({} like it)", self.lines)
         } else {
@@ -146,7 +146,7 @@ pub fn signature(msg: &str) -> String {
 /// Consecutive failures to start a session, per issue.
 #[derive(Debug)]
 pub struct Backoff<K> {
-    failures: BTreeMap<K, (u32, DateTime<Utc>)>,
+    failures: BTreeMap<K, (u32, Timestamp)>,
 }
 
 impl<K> Default for Backoff<K> {
@@ -162,14 +162,14 @@ const MAX_BACKOFF_MINUTES: i64 = 30;
 
 impl<K: Ord + Clone> Backoff<K> {
     /// Records a failure; returns when the next attempt is due.
-    pub fn fail(&mut self, key: &K, now: DateTime<Utc>) -> DateTime<Utc> {
+    pub fn fail(&mut self, key: &K, now: Timestamp) -> Timestamp {
         let n = self.failures.get(key).map_or(0, |f| f.0) + 1;
         // The first retry is the next poll: most failures are a lock or a
         // network hiccup that is gone by then. Then 2, 4, 8, ... minutes.
         let wait = if n <= 1 {
-            Duration::zero()
+            SignedDuration::ZERO
         } else {
-            Duration::minutes((1i64 << (n - 1).min(10)).min(MAX_BACKOFF_MINUTES))
+            SignedDuration::from_mins((1i64 << (n - 1).min(10)).min(MAX_BACKOFF_MINUTES))
         };
         let next = now + wait;
         self.failures.insert(key.clone(), (n, next));
@@ -182,12 +182,12 @@ impl<K: Ord + Clone> Backoff<K> {
 
     /// While the issue waits for its next attempt: the failures so far and
     /// when it is due.
-    pub fn waiting(&self, key: &K, now: DateTime<Utc>) -> Option<(u32, DateTime<Utc>)> {
+    pub fn waiting(&self, key: &K, now: Timestamp) -> Option<(u32, Timestamp)> {
         self.failures.get(key).copied().filter(|(_, t)| *t > now)
     }
 
     /// The issues that wait for their next attempt at `now`.
-    pub fn all_waiting(&self, now: DateTime<Utc>) -> Vec<(K, u32, DateTime<Utc>)> {
+    pub fn all_waiting(&self, now: Timestamp) -> Vec<(K, u32, Timestamp)> {
         self.failures
             .iter()
             .filter(|(_, (_, t))| *t > now)
@@ -270,8 +270,8 @@ pub fn notify(command: &str, message: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn t(min: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000, 0).unwrap() + Duration::minutes(min)
+    fn t(min: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000).unwrap() + SignedDuration::from_mins(min)
     }
 
     #[test]

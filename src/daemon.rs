@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::app::ReviewApp;
 use crate::config::{Config, MergeMethod, RepoConfig};
@@ -21,6 +21,7 @@ use crate::scheduler::{Capacity, Entry, History, Plan, Policy, Verdict, schedule
 use crate::session;
 use crate::slots::{self, Slot};
 use crate::state::{Asked, CiSeen, Conversation, Kind, Mode, ReviewedPr, SlotLock, State, Status};
+use crate::time;
 use crate::tmux;
 
 pub struct Options {
@@ -70,7 +71,7 @@ pub struct Daemon {
 }
 
 pub fn log_line(path: &std::path::Path, msg: &str) {
-    let line = format!("{} {msg}", Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
+    let line = format!("{} {msg}", Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ"));
     eprintln!("{line}");
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
@@ -159,7 +160,7 @@ impl Daemon {
     fn backing_off(&self, r: &IssueRef) -> bool {
         self.backoff
             .borrow()
-            .waiting(&r.key(), Utc::now())
+            .waiting(&r.key(), Timestamp::now())
             .is_some()
     }
 
@@ -172,7 +173,7 @@ impl Daemon {
             }
             Err(e) => {
                 self.error(&format!("{r}: {what} failed: {e:#}"));
-                self.backoff.borrow_mut().fail(&r.key(), Utc::now());
+                self.backoff.borrow_mut().fail(&r.key(), Timestamp::now());
                 None
             }
         }
@@ -183,7 +184,7 @@ impl Daemon {
     /// raised ones in `status.json`.
     fn raise_alarms(&mut self) {
         let errors = std::mem::take(&mut *self.errors.borrow_mut());
-        let now = Utc::now();
+        let now = Timestamp::now();
         for ev in self
             .alarms
             .observe(&errors, now, self.cfg.alarm_after_polls)
@@ -192,7 +193,7 @@ impl Daemon {
                 Event::Raised(a) => format!("alarm: {}", a.summary(now)),
                 Event::Cleared(a) => format!(
                     "alarm cleared after {} min: {}",
-                    (now - a.since).num_minutes(),
+                    (now - a.since).as_mins(),
                     a.message
                 ),
             };
@@ -250,15 +251,12 @@ impl Daemon {
             held: self
                 .backoff
                 .borrow()
-                .all_waiting(Utc::now())
+                .all_waiting(Timestamp::now())
                 .into_iter()
                 .map(|(k, n, at)| {
                     (
                         k,
-                        format!(
-                            "failed {n} times, next try at {}",
-                            at.with_timezone(&chrono::Local).format("%H:%M")
-                        ),
+                        format!("failed {n} times, next try at {}", time::local_hm(at)),
                     )
                 })
                 .collect(),
@@ -688,7 +686,7 @@ impl Daemon {
             .map(|l| l.issue.clone())
             .collect();
         let mut status = Status {
-            last_poll: Some(Utc::now()),
+            last_poll: Some(Timestamp::now()),
             last_error: None,
             mode: Some(self.opts.mode),
             plan: plan_out,
@@ -698,10 +696,10 @@ impl Daemon {
             alarms: self.alarms.active(),
             hold: self.hold.clone(),
         };
-        status.record_usage(Utc::now(), self.state.locks()?.len());
+        status.record_usage(Timestamp::now(), self.state.locks()?.len());
         self.state.save_status(&status)?;
         let backlog = crate::graph::backlog(&status.graph, &status.plan);
-        if let Err(e) = self.state.record_backlog(Utc::now(), backlog) {
+        if let Err(e) = self.state.record_backlog(Timestamp::now(), backlog) {
             self.log(&format!("couldn't record the backlog: {e:#}"));
         }
         Ok(claimed)
@@ -1028,7 +1026,9 @@ impl Daemon {
             self.state.save_ci_watch(&watch)?;
         }
         let earlier = asked
-            .filter(|a| Utc::now() - a.at < chrono::Duration::days(ASKED_RESUME_DAYS))
+            .filter(|a| {
+                Timestamp::now() - a.at < SignedDuration::from_hours(24 * ASKED_RESUME_DAYS)
+            })
             .and_then(|a| Some((a.branch, watch.sessions.get(&key)?.clone())));
         let index = match &earlier {
             Some((_, conv)) if self.slot_free(&repo, conv.slot)? => conv.slot,
@@ -1126,7 +1126,7 @@ impl Daemon {
             name: name.clone(),
             tmux_window: Some(window.clone()),
             pid: Some(pid),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             kind: Kind::Implement,
             review: None,
             done_since: None,
@@ -1137,7 +1137,7 @@ impl Daemon {
         if let Some(epic) = &issue.parent {
             hist.epic_first_claim
                 .entry(History::key(epic))
-                .or_insert_with(Utc::now);
+                .or_insert_with(Timestamp::now);
             self.state.save_history(hist)?;
         }
         self.gh.comment(
@@ -1174,7 +1174,7 @@ impl Daemon {
         if timeout == 0 || self.opts.mode != Mode::Interactive {
             return Ok(());
         }
-        let now = Utc::now();
+        let now = Timestamp::now();
         for lock in self.state.locks()? {
             let Some(window) = &lock.tmux_window else {
                 continue;
@@ -1192,12 +1192,12 @@ impl Daemon {
             // Someone answered in a way the prompt hook doesn't see (a `!`
             // command, a session started without the hook): wait anew.
             if let Some(t) = self.last_input(&lock)
-                && t > w.since + chrono::Duration::seconds(5)
+                && t > w.since + SignedDuration::from_secs(5)
             {
                 w.since = t;
                 self.state.set_waiting(&lock.repo, lock.slot, &w)?;
             }
-            if (now - w.since).num_seconds() < timeout as i64 {
+            if (now - w.since).as_secs() < timeout as i64 {
                 continue;
             }
             if let Err(e) = tmux::send_line(window, &question_handoff(&lock, timeout)) {
@@ -1230,7 +1230,7 @@ impl Daemon {
     }
 
     /// When the session of `lock` last got input, from its transcript.
-    fn last_input(&self, lock: &SlotLock) -> Option<DateTime<Utc>> {
+    fn last_input(&self, lock: &SlotLock) -> Option<Timestamp> {
         let repo = self.cfg.repo(&lock.repo)?;
         session::last_input(&Slot::new(&self.cfg, repo, lock.slot).dir)
     }
@@ -1241,7 +1241,7 @@ impl Daemon {
     /// left to do: its window closes at once, whatever the setting.
     fn close_done(&self, snap: &Snapshot) -> Result<()> {
         let windows = tmux::window_ids();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let locks = self.state.locks()?;
         // An issue missing from the snapshot is closed or lost its labels.
         let missing: Vec<IssueRef> = locks
@@ -1438,7 +1438,7 @@ impl Daemon {
                 checked.insert(
                     epic_key(epic),
                     crate::state::EpicChecked {
-                        at: Utc::now(),
+                        at: Timestamp::now(),
                         fingerprint: epic_fingerprint(b, &blockers),
                     },
                 );
@@ -1499,7 +1499,7 @@ impl Daemon {
             name: name.clone(),
             tmux_window: Some(window.clone()),
             pid: Some(pid),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             kind: Kind::EpicCheck,
             review: None,
             done_since: None,
@@ -1730,7 +1730,7 @@ impl Daemon {
             name: name.clone(),
             tmux_window: Some(window.clone()),
             pid: Some(pid),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             kind: Kind::Review,
             review: Some(review.clone()),
             done_since: None,
@@ -1856,14 +1856,14 @@ impl Daemon {
             _ => {
                 let s = CiSeen {
                     head_sha: checks.head_sha.clone(),
-                    at: Utc::now(),
+                    at: Timestamp::now(),
                 };
                 w.seen.insert(key.clone(), s.clone());
                 self.state.save_ci_watch(&w)?;
                 s
             }
         };
-        let verdict = ci_verdict(checks.state.as_deref(), Utc::now() - seen.at);
+        let verdict = ci_verdict(checks.state.as_deref(), Timestamp::now() - seen.at);
         if verdict == CiVerdict::Pending || !self.still_waits_for_ci(r) {
             return Ok(());
         }
@@ -2064,7 +2064,7 @@ impl Daemon {
             name: name.clone(),
             tmux_window: Some(window.clone()),
             pid: Some(pid),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             kind: Kind::Implement,
             review: None,
             done_since: None,
@@ -2472,17 +2472,17 @@ struct Launch<'a> {
 /// Why a live session's window should close now, if it should: its issue
 /// is closed, or it has been done for `grace` seconds.
 pub fn close_reason(
-    done_since: Option<DateTime<Utc>>,
+    done_since: Option<Timestamp>,
     ended: Option<&str>,
     grace: Option<u64>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<String> {
     if let Some(why) = ended {
         return Some(why.into());
     }
     let (since, grace) = (done_since?, grace?);
-    (now >= since + chrono::Duration::seconds(grace as i64))
-        .then(|| format!("done since {}", since.format("%H:%M")))
+    (now - since >= SignedDuration::from_secs(grace as i64))
+        .then(|| format!("done since {}", since.strftime("%H:%M")))
 }
 
 /// Why a session has nothing left to do, judged from its issue after the
@@ -2559,7 +2559,7 @@ pub fn epic_check_due(
     {
         return Err(format!(
             "skipped: epic check of {e} unchanged since {} (set {READY} on it to check it again)",
-            l.at.format("%Y-%m-%d %H:%M UTC")
+            l.at.strftime("%Y-%m-%d %H:%M UTC")
         ));
     }
     Ok(())
@@ -2754,12 +2754,12 @@ pub enum CiVerdict {
 
 /// The verdict on a PR's check rollup `state`, `waited` after issuewright first
 /// saw its head commit.
-pub fn ci_verdict(state: Option<&str>, waited: chrono::Duration) -> CiVerdict {
+pub fn ci_verdict(state: Option<&str>, waited: SignedDuration) -> CiVerdict {
     match state {
         Some("SUCCESS") => CiVerdict::Green,
         Some("FAILURE" | "ERROR") => CiVerdict::Red,
         Some(_) => CiVerdict::Pending,
-        None if waited >= chrono::Duration::seconds(NO_CHECKS_GRACE_SECS) => CiVerdict::Green,
+        None if waited >= SignedDuration::from_secs(NO_CHECKS_GRACE_SECS) => CiVerdict::Green,
         None => CiVerdict::Pending,
     }
 }
@@ -2802,7 +2802,7 @@ pub fn print_plan(plan: &Plan, locks: &[SlotLock]) {
                 l.kind,
                 l.slot,
                 l.repo,
-                l.started_at.format("%Y-%m-%d %H:%M")
+                l.started_at.strftime("%Y-%m-%d %H:%M")
             );
         }
         println!();
@@ -2889,7 +2889,7 @@ mod tests {
                 title: "t".into(),
                 state: IssueState::Open,
                 labels: labels.iter().map(|l| l.to_string()).collect(),
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 closed_at: None,
                 merged_pr: None,
             },
@@ -3022,8 +3022,8 @@ mod tests {
 
     #[test]
     fn closed_issue_closes_at_once_done_one_after_the_grace_period() {
-        let now = Utc::now();
-        let min = |m: i64| Some(now - chrono::Duration::minutes(m));
+        let now = Timestamp::now();
+        let min = |m: i64| Some(now - SignedDuration::from_mins(m));
         // Closed: at once, even without close_done_after_secs or a done time.
         assert!(
             close_reason(None, Some("its issue is closed"), None, now)
@@ -3248,7 +3248,7 @@ mod tests {
 
     #[test]
     fn ci_verdicts() {
-        let s = chrono::Duration::seconds;
+        let s = SignedDuration::from_secs;
         assert_eq!(ci_verdict(Some("SUCCESS"), s(0)), CiVerdict::Green);
         assert_eq!(ci_verdict(Some("FAILURE"), s(0)), CiVerdict::Red);
         assert_eq!(ci_verdict(Some("ERROR"), s(0)), CiVerdict::Red);

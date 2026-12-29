@@ -73,7 +73,7 @@ impl ReviewApp {
 
     /// A JWT that authenticates as the app itself, valid for nine minutes.
     fn jwt(&self) -> Result<String> {
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let claims = Claims {
             // A minute back, against clock drift.
             iat: now - 60,
