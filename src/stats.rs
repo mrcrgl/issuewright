@@ -11,12 +11,14 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan};
 use serde_json::Value;
 
 use crate::config::Config;
 use crate::graph::Backlog;
 use crate::state::{BacklogSample, State};
+use crate::time::{local_date, today};
 
 /// What one log line says happened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,7 +98,7 @@ fn issue_key(subject: &str) -> Option<String> {
 /// One day's numbers, in local time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Day {
-    pub date: NaiveDate,
+    pub date: Date,
     pub claimed: usize,
     pub reviews: usize,
     pub to_ci: usize,
@@ -164,16 +166,16 @@ impl Tokens {
 
 /// Days from the log's lines (time, message), oldest first, every day from
 /// the first event to `today` included.
-pub fn days(lines: &[(DateTime<Utc>, String)], today: NaiveDate) -> Vec<Day> {
-    let mut by_day: BTreeMap<NaiveDate, Day> = BTreeMap::new();
-    let mut first_claim: HashMap<String, DateTime<Utc>> = HashMap::new();
+pub fn days(lines: &[(Timestamp, String)], today: Date) -> Vec<Day> {
+    let mut by_day: BTreeMap<Date, Day> = BTreeMap::new();
+    let mut first_claim: HashMap<String, Timestamp> = HashMap::new();
     let mut approved: HashSet<String> = HashSet::new();
-    let mut in_ci: HashMap<String, DateTime<Utc>> = HashMap::new();
+    let mut in_ci: HashMap<String, Timestamp> = HashMap::new();
     for (t, l) in lines {
         let Some((issue, kind)) = classify(l) else {
             continue;
         };
-        let date = t.with_timezone(&Local).date_naive();
+        let date = local_date(*t);
         let d = by_day.entry(date).or_insert_with(|| Day {
             date,
             ..Day::default()
@@ -193,7 +195,7 @@ pub fn days(lines: &[(DateTime<Utc>, String)], today: NaiveDate) -> Vec<Day> {
                     d.ci_red += 1;
                 }
                 if let Some(since) = in_ci.remove(&issue) {
-                    d.ci_minutes.push((*t - since).num_minutes());
+                    d.ci_minutes.push((*t - since).as_mins());
                 }
             }
             Kind::Conflict => d.conflicts += 1,
@@ -202,7 +204,7 @@ pub fn days(lines: &[(DateTime<Utc>, String)], today: NaiveDate) -> Vec<Day> {
                 if approved.insert(issue.clone())
                     && let Some(c) = first_claim.get(&issue)
                 {
-                    d.lead_minutes.push((*t - *c).num_minutes());
+                    d.lead_minutes.push((*t - *c).as_mins());
                 }
             }
             Kind::ChangesRequested => d.changes_requested += 1,
@@ -215,7 +217,7 @@ pub fn days(lines: &[(DateTime<Utc>, String)], today: NaiveDate) -> Vec<Day> {
         return vec![];
     };
     first
-        .iter_days()
+        .series(1.day())
         .take_while(|d| *d <= today)
         .map(|date| {
             by_day.remove(&date).unwrap_or(Day {
@@ -227,7 +229,7 @@ pub fn days(lines: &[(DateTime<Utc>, String)], today: NaiveDate) -> Vec<Day> {
 }
 
 /// Adds the tokens of each local day to `days`.
-pub fn add_tokens(days: &mut [Day], tokens: &BTreeMap<NaiveDate, Tokens>) {
+pub fn add_tokens(days: &mut [Day], tokens: &BTreeMap<Date, Tokens>) {
     for d in days {
         if let Some(t) = tokens.get(&d.date) {
             d.tokens.add(t);
@@ -240,24 +242,24 @@ pub fn add_backlog(days: &mut [Day], history: &[BacklogSample]) {
     for d in days {
         d.backlog = history
             .iter()
-            .rfind(|s| s.at.with_timezone(&Local).date_naive() == d.date)
+            .rfind(|s| local_date(s.at) == d.date)
             .map(|s| s.counts);
     }
 }
 
 /// The whole log, parsed.
-pub fn read_log(cfg: &Config) -> Vec<(DateTime<Utc>, String)> {
+pub fn read_log(cfg: &Config) -> Vec<(Timestamp, String)> {
     let text = std::fs::read_to_string(cfg.logs_dir().join("issuewright.log")).unwrap_or_default();
     parse_log(&text)
 }
 
 /// Lines with their time, skipping lines without one (the continuation of a
 /// multi-line message).
-pub fn parse_log(text: &str) -> Vec<(DateTime<Utc>, String)> {
+pub fn parse_log(text: &str) -> Vec<(Timestamp, String)> {
     text.lines()
         .filter_map(|l| {
             let (t, rest) = l.split_once(' ')?;
-            let t = DateTime::parse_from_rfc3339(t).ok()?.with_timezone(&Utc);
+            let t = t.parse().ok()?;
             Some((t, rest.to_string()))
         })
         .collect()
@@ -274,7 +276,7 @@ pub struct TokenScan {
     /// What each message id counted so far, per session (the transcript's
     /// name). A turn with several content blocks is written once per block.
     seen: HashMap<String, HashMap<String, Tokens>>,
-    pub by_day: BTreeMap<NaiveDate, Tokens>,
+    pub by_day: BTreeMap<Date, Tokens>,
 }
 
 impl TokenScan {
@@ -325,7 +327,7 @@ impl TokenScan {
 }
 
 /// A model turn's local day, message id and tokens.
-fn assistant_turn(line: &str) -> Option<(NaiveDate, String, Tokens)> {
+fn assistant_turn(line: &str) -> Option<(Date, String, Tokens)> {
     if !line.contains(r#""type":"assistant""#) {
         return None;
     }
@@ -336,9 +338,9 @@ fn assistant_turn(line: &str) -> Option<(NaiveDate, String, Tokens)> {
     }
     let u = m.get("usage")?;
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let t: DateTime<Utc> = v.get("timestamp")?.as_str()?.parse().ok()?;
+    let t: Timestamp = v.get("timestamp")?.as_str()?.parse().ok()?;
     Some((
-        t.with_timezone(&Local).date_naive(),
+        local_date(t),
         m.get("id")?.as_str()?.to_string(),
         Tokens {
             input: n("input_tokens"),
@@ -403,7 +405,7 @@ pub type Table = (Vec<&'static str>, Vec<Vec<String>>);
 /// done, and how long it took, what it cost and what was left.
 pub fn tables(days: &[Day]) -> [Table; 2] {
     let opt = |o: Option<String>| o.unwrap_or_else(|| "–".into());
-    let day = |d: &Day| d.date.format("%a %m-%d").to_string();
+    let day = |d: &Day| d.date.strftime("%a %m-%d").to_string();
     let work = (
         vec![
             "day", "started", "reviews", "to CI", "CI red", "rebase", "changes", "approved",
@@ -558,7 +560,7 @@ fn print_table(header: &[&str], rows: Vec<Vec<String>>) {
 
 /// `issuewright stats`: the last `days` days.
 pub fn print(cfg: &Config, n: usize, tokens: bool) -> Result<()> {
-    let today = Local::now().date_naive();
+    let today = today();
     let mut all = days(&read_log(cfg), today);
     if let Ok(h) = State::open(cfg.state_dir()).and_then(|s| s.backlog()) {
         add_backlog(&mut all, &h);
@@ -597,7 +599,6 @@ pub fn print(cfg: &Config, n: usize, tokens: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     const LOG: &str = "\
 2026-11-22T08:00:00Z app#1: claimed, slot 1, window @1, branch feat/1-x
@@ -635,7 +636,7 @@ mod tests {
     #[test]
     fn days_count_events_and_times() {
         let lines = parse_log(LOG);
-        let today = lines[0].0.with_timezone(&Local).date_naive();
+        let today = local_date(lines[0].0);
         let d = days(&lines, today);
         assert_eq!(d.len(), 1);
         let d = &d[0];
@@ -655,8 +656,8 @@ mod tests {
     #[test]
     fn empty_days_are_filled_in() {
         let lines = parse_log(LOG);
-        let first = lines[0].0.with_timezone(&Local).date_naive();
-        let d = days(&lines, first + chrono::Days::new(2));
+        let first = local_date(lines[0].0);
+        let d = days(&lines, first + 2.days());
         assert_eq!(d.len(), 3);
         assert_eq!(d[2].claimed, 0);
         let [work, flow] = tables(&d);
@@ -668,11 +669,12 @@ mod tests {
 
     #[test]
     fn a_day_takes_the_backlog_of_its_last_sample() {
-        let at = |h: u32| {
-            Local
-                .with_ymd_and_hms(2026, 11, 22, h, 0, 0)
+        let at = |h: i8| {
+            jiff::civil::date(2026, 11, 22)
+                .at(h, 0, 0, 0)
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
                 .unwrap()
-                .with_timezone(&Utc)
+                .timestamp()
         };
         let sample = |h, q| BacklogSample {
             at: at(h),
@@ -683,11 +685,11 @@ mod tests {
         };
         let mut d = vec![
             Day {
-                date: at(12).with_timezone(&Local).date_naive(),
+                date: local_date(at(12)),
                 ..Default::default()
             },
             Day {
-                date: at(12).with_timezone(&Local).date_naive() + chrono::Days::new(1),
+                date: local_date(at(12)) + 1.day(),
                 ..Default::default()
             },
         ];

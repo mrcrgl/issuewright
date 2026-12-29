@@ -786,7 +786,7 @@ mod tests {
                 title: String::new(),
                 state: IssueState::Open,
                 labels: vec![label.into()],
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 closed_at: None,
                 merged_pr: None,
             },

@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::config::BlockerDone;
@@ -47,7 +47,7 @@ pub struct Capacity {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct History {
     /// When issuewright first claimed a sub-issue of an epic, keyed by the epic.
-    pub epic_first_claim: BTreeMap<String, DateTime<Utc>>,
+    pub epic_first_claim: BTreeMap<String, Timestamp>,
 }
 
 impl History {
@@ -102,7 +102,7 @@ impl Plan {
 struct EpicInfo {
     r: IssueRef,
     started: bool,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     priority: u8,
     has_open_subs: bool,
 }
@@ -466,13 +466,12 @@ pub fn schedule(snap: &Snapshot, policy: &Policy, cap: &Capacity, hist: &History
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     const MONO: &str = "acme/mono";
     const WEB: &str = "acme/web";
 
-    fn t(day: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, day, 12, 0, 0).unwrap()
+    fn t(day: u32) -> Timestamp {
+        format!("2026-11-{day:02}T12:00:00Z").parse().unwrap()
     }
 
     fn st(repo: &str, n: u64, labels: &[&str], day: u32) -> IssueStatus {

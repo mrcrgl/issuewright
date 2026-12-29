@@ -6,10 +6,6 @@ targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 [advisories]
 # Unmaintained crates warn instead of failing; vulnerabilities fail.
 unmaintained = "workspace"
-ignore = [
-  # chrono is unmaintained, with no safe upgrade; replacing it is #5.
-  { id = "RUSTSEC-2026-0543", reason = "no replacement yet, tracked in #5" },
-]
 
 [licenses]
 # Licenses compatible with MIT OR Apache-2.0.

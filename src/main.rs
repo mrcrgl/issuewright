@@ -20,6 +20,7 @@ mod slot_health;
 mod slots;
 mod state;
 mod stats;
+mod time;
 mod tmux;
 mod tools;
 mod watch;
@@ -333,7 +334,7 @@ fn status(cfg: &Config, tree: bool) -> Result<()> {
     match st.last_poll {
         Some(t) => println!(
             "Last poll: {} ({})",
-            t.format("%Y-%m-%d %H:%M:%S UTC"),
+            t.strftime("%Y-%m-%d %H:%M:%S UTC"),
             st.mode.map(|m| m.to_string()).unwrap_or_default()
         ),
         None => println!("Last poll: never"),
@@ -345,7 +346,7 @@ fn status(cfg: &Config, tree: bool) -> Result<()> {
         println!("Hold: {h}");
     }
     for a in &st.alarms {
-        println!("Alarm: {}", a.summary(chrono::Utc::now()));
+        println!("Alarm: {}", a.summary(jiff::Timestamp::now()));
     }
     println!("\nSlots:");
     let windows = tmux::window_ids();
@@ -360,9 +361,9 @@ fn status(cfg: &Config, tree: bool) -> Result<()> {
                     Some(u) => println!(
                         "  {} {i}: unhealthy since {}, failed {} times, next check at {}: {}",
                         r.short(),
-                        u.since.format("%Y-%m-%d %H:%M UTC"),
+                        u.since.strftime("%Y-%m-%d %H:%M UTC"),
                         u.failures,
-                        u.next_check().format("%H:%M UTC"),
+                        u.next_check().strftime("%H:%M UTC"),
                         u.error
                     ),
                 },
@@ -380,7 +381,7 @@ fn status(cfg: &Config, tree: bool) -> Result<()> {
                     let done = match (l.done_since, cfg.close_done_after_secs) {
                         (Some(t), Some(g)) => format!(
                             ", done, closes at {}",
-                            (t + chrono::Duration::seconds(g as i64)).format("%H:%M UTC")
+                            (t + jiff::SignedDuration::from_secs(g as i64)).strftime("%H:%M UTC")
                         ),
                         _ if st
                             .done_waiting_to_close

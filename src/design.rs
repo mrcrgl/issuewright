@@ -63,7 +63,7 @@ mod tests {
     use crate::config::BlockerDone;
     use crate::graph::{self, End};
     use crate::scheduler::{Capacity, History, Plan, Policy, Verdict, schedule};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use std::collections::BTreeMap;
 
     const REPO: &str = "acme/app";
@@ -74,7 +74,7 @@ mod tests {
             title: format!("issue {n}"),
             state: IssueState::Open,
             labels: labels.iter().map(|l| l.to_string()).collect(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             closed_at: None,
             merged_pr: None,
         }

@@ -1,7 +1,7 @@
 //! Slots set aside because preparing them failed: which slot to use instead,
 //! and when to check a broken one again.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::config::RepoConfig;
@@ -18,9 +18,9 @@ pub struct UnhealthySlot {
     pub slot: usize,
     /// The last failure, on one line.
     pub error: String,
-    pub since: DateTime<Utc>,
+    pub since: Timestamp,
     /// When it last failed.
-    pub failed_at: DateTime<Utc>,
+    pub failed_at: Timestamp,
     pub failures: u32,
 }
 
@@ -31,9 +31,9 @@ impl UnhealthySlot {
 
     /// When the slot is checked again: 1, 2, 4, 8, then every 10 minutes
     /// after a failure.
-    pub fn next_check(&self) -> DateTime<Utc> {
+    pub fn next_check(&self) -> Timestamp {
         let minutes = 1i64 << self.failures.saturating_sub(1).min(10);
-        self.failed_at + Duration::minutes(minutes.min(MAX_WAIT_MINUTES))
+        self.failed_at + SignedDuration::from_mins(minutes.min(MAX_WAIT_MINUTES))
     }
 }
 
@@ -68,7 +68,7 @@ pub fn record_failure(
     repo: &str,
     slot: usize,
     error: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     let error = error
         .lines()
@@ -166,8 +166,8 @@ mod tests {
         .unwrap()
     }
 
-    fn at(min: i64) -> DateTime<Utc> {
-        "2026-12-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    fn at(min: i64) -> Timestamp {
+        "2026-12-01T10:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_mins(min)
     }
 
     #[test]
@@ -209,7 +209,7 @@ mod tests {
         let mut waits = Vec::new();
         for n in 0..6 {
             record_failure(&mut bad, "acme/app", 1, "x", at(n * 60));
-            waits.push((bad[0].next_check() - bad[0].failed_at).num_minutes());
+            waits.push((bad[0].next_check() - bad[0].failed_at).as_mins());
         }
         assert_eq!(waits, [1, 2, 4, 8, 10, 10]);
         assert_eq!((bad.len(), bad[0].since), (1, at(0)));

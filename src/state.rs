@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::model::IssueRef;
@@ -72,7 +72,7 @@ pub struct SlotLock {
     pub name: String,
     pub tmux_window: Option<String>,
     pub pid: Option<u32>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     #[serde(default)]
     pub kind: Kind,
     /// Review sessions only.
@@ -81,7 +81,7 @@ pub struct SlotLock {
     /// When issuewright first saw the session's issue at its end label; the window
     /// is closed `close_done_after_secs` later.
     #[serde(default)]
-    pub done_since: Option<DateTime<Utc>>,
+    pub done_since: Option<Timestamp>,
     /// The Claude Code session id (`--session-id`), to resume it later.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -113,7 +113,7 @@ pub struct CiWatch {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Asked {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// The branch the session pushed its work in progress to.
     pub branch: String,
 }
@@ -122,23 +122,23 @@ pub struct Asked {
 /// `Stop` hook writes this, its `UserPromptSubmit` hook removes it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Waiting {
-    pub since: DateTime<Utc>,
+    pub since: Timestamp,
     /// When issuewright told it to move its question to GitHub.
     #[serde(default)]
-    pub nudged_at: Option<DateTime<Utc>>,
+    pub nudged_at: Option<Timestamp>,
 }
 
 /// Sessions running at one time, the most within each ten minutes.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Usage {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub busy: usize,
 }
 
 /// The backlog at one poll, the last of each hour.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BacklogSample {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     #[serde(flatten)]
     pub counts: crate::graph::Backlog,
 }
@@ -150,22 +150,22 @@ const BACKLOG_DAYS: i64 = 90;
 /// hour, and drops samples older than [`BACKLOG_DAYS`].
 pub fn add_backlog(
     history: &mut Vec<BacklogSample>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     counts: crate::graph::Backlog,
 ) {
-    let hour = |t: DateTime<Utc>| t.timestamp().div_euclid(3600);
+    let hour = |t: Timestamp| t.as_second().div_euclid(3600);
     match history.last_mut() {
         Some(s) if hour(s.at) == hour(now) => *s = BacklogSample { at: now, counts },
         _ => history.push(BacklogSample { at: now, counts }),
     }
-    let since = now - chrono::Duration::days(BACKLOG_DAYS);
+    let since = now - SignedDuration::from_hours(24 * BACKLOG_DAYS);
     history.retain(|s| s.at > since);
 }
 
 /// The last epic check that left its epic open, keyed by `owner/name#n`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpicChecked {
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// What the check saw: the epic's body, labels, sub-issues and blockers
     /// (see `daemon::epic_fingerprint`).
     pub fingerprint: String,
@@ -174,7 +174,7 @@ pub struct EpicChecked {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CiSeen {
     pub head_sha: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// A CI failure a session was resumed for.
@@ -186,7 +186,7 @@ pub struct CiHandled {
     /// Since when the issue waits for CI again with this failure unchanged
     /// and no check running.
     #[serde(default)]
-    pub idle_since: Option<DateTime<Utc>>,
+    pub idle_since: Option<Timestamp>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -199,7 +199,7 @@ pub struct Conversation {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
-    pub last_poll: Option<DateTime<Utc>>,
+    pub last_poll: Option<Timestamp>,
     pub last_error: Option<String>,
     pub mode: Option<Mode>,
     pub plan: Plan,
@@ -225,14 +225,14 @@ pub struct Status {
 impl Status {
     /// Adds `busy` sessions at `now` to the usage, in ten-minute buckets, and
     /// drops samples older than a day.
-    pub fn record_usage(&mut self, now: DateTime<Utc>, busy: usize) {
+    pub fn record_usage(&mut self, now: Timestamp, busy: usize) {
         const BUCKET: i64 = 600;
-        let bucket = |t: DateTime<Utc>| t.timestamp().div_euclid(BUCKET);
+        let bucket = |t: Timestamp| t.as_second().div_euclid(BUCKET);
         match self.usage.last_mut() {
             Some(u) if bucket(u.at) == bucket(now) => u.busy = u.busy.max(busy),
             _ => self.usage.push(Usage { at: now, busy }),
         }
-        let since = now - chrono::Duration::days(1);
+        let since = now - SignedDuration::from_hours(24);
         self.usage.retain(|u| u.at > since);
     }
 }
@@ -386,7 +386,7 @@ impl State {
     pub fn backlog(&self) -> Result<Vec<BacklogSample>> {
         read_json(&self.dir.join("backlog.json"))
     }
-    pub fn record_backlog(&self, now: DateTime<Utc>, counts: crate::graph::Backlog) -> Result<()> {
+    pub fn record_backlog(&self, now: Timestamp, counts: crate::graph::Backlog) -> Result<()> {
         let mut h = self.backlog()?;
         add_backlog(&mut h, now, counts);
         write_json(&self.dir.join("backlog.json"), &h)
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn usage_keeps_the_peak_of_each_ten_minutes_for_a_day() {
-        let t = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let t = |s: &str| s.parse::<Timestamp>().unwrap();
         let mut st = Status::default();
         st.record_usage(t("2026-11-22T10:00:00Z"), 1);
         st.record_usage(t("2026-11-22T10:05:00Z"), 3);
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn backlog_keeps_the_last_sample_of_each_hour() {
-        let t = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let t = |s: &str| s.parse::<Timestamp>().unwrap();
         let b = |q| crate::graph::Backlog {
             qualified: q,
             ..Default::default()
@@ -426,5 +426,28 @@ mod tests {
         assert_eq!(q, [2, 3]);
         let json = serde_json::to_string(&h[0]).unwrap();
         assert!(json.contains(r#""qualified":2"#), "{json}");
+    }
+
+    /// The timestamps' format in the state files is fixed: files written by
+    /// an earlier version load, and what is written is the same again.
+    #[test]
+    fn state_files_keep_their_timestamps() {
+        let lock = concat!(
+            r#"{"repo":"o/a","slot":1,"issue":{"repo":"o/a","number":5},"mode":"interactive","#,
+            r#""branch":"feat/5-x","name":"a#5","tmux_window":"@1","pid":7,"#,
+            r#""started_at":"2026-11-22T10:00:00.123456789Z","kind":"implement","review":null,"#,
+            r#""done_since":"2026-11-22T11:30:00Z","session_id":null}"#
+        );
+        let l: SlotLock = serde_json::from_str(lock).unwrap();
+        assert_eq!(serde_json::to_string(&l).unwrap(), lock);
+
+        // Earlier versions wrote milliseconds and microseconds in full.
+        let w = |t: &str| {
+            serde_json::from_str::<Waiting>(&format!(r#"{{"since":"{t}"}}"#))
+                .unwrap()
+                .since
+        };
+        assert_eq!(w("2026-11-22T10:05:00.120Z"), w("2026-11-22T10:05:00.12Z"));
+        assert!(w("2026-11-22T10:05:00.000120Z") > w("2026-11-22T10:05:00Z"));
     }
 }

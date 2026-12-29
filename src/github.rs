@@ -6,7 +6,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use crate::body::dependency_refs;
@@ -594,10 +594,10 @@ fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     cur.as_str()
 }
 
-fn time_at(v: &Value, key: &str) -> Result<Option<DateTime<Utc>>> {
+fn time_at(v: &Value, key: &str) -> Result<Option<Timestamp>> {
     match v.get(key).and_then(Value::as_str) {
         None => Ok(None),
-        Some(s) => Ok(Some(DateTime::parse_from_rfc3339(s)?.with_timezone(&Utc))),
+        Some(s) => Ok(Some(s.parse()?)),
     }
 }
 

@@ -114,7 +114,7 @@ pub fn run(cfg: &Config, repo: &str, slot: usize) -> Result<()> {
                     repo,
                     slot,
                     &Waiting {
-                        since: chrono::Utc::now(),
+                        since: jiff::Timestamp::now(),
                         nudged_at: None,
                     },
                 )?;

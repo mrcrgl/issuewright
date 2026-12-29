@@ -61,7 +61,7 @@ pub fn transcript_dir(dir: &Path) -> PathBuf {
 /// newest `user` entry in its newest transcript. That includes `!` shell
 /// commands and messages from the Claude app, which issuewright's
 /// `UserPromptSubmit` hook doesn't see or older sessions don't have.
-pub fn last_input(dir: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
+pub fn last_input(dir: &Path) -> Option<jiff::Timestamp> {
     use std::io::{Read, Seek, SeekFrom};
     let newest = std::fs::read_dir(transcript_dir(dir))
         .ok()?
@@ -82,7 +82,7 @@ pub fn last_input(dir: &Path) -> Option<chrono::DateTime<chrono::Utc>> {
 
 /// The newest input's time in transcript lines; a line cut off at the start
 /// of the tail doesn't parse and is skipped.
-fn last_input_in(lines: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+fn last_input_in(lines: &str) -> Option<jiff::Timestamp> {
     lines.lines().rev().find_map(|l| {
         let v: Value = serde_json::from_str(l).ok()?;
         if !is_input(&v) {
@@ -947,7 +947,7 @@ mod tests {
                 title: "Design".into(),
                 state: crate::model::IssueState::Open,
                 labels: labels.iter().map(|l| l.to_string()).collect(),
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 closed_at: None,
                 merged_pr: None,
             };
@@ -1223,8 +1223,8 @@ deny = ["Bash(rm -rf *)"]
             "\n",
         );
         assert_eq!(
-            last_input_in(lines).map(|t| t.to_rfc3339()),
-            Some("2026-11-23T10:05:46+00:00".into())
+            last_input_in(lines).map(|t| t.to_string()),
+            Some("2026-11-23T10:05:46Z".into())
         );
         assert_eq!(last_input_in("not json\n"), None);
     }
@@ -1242,8 +1242,8 @@ deny = ["Bash(rm -rf *)"]
             "\n",
         );
         assert_eq!(
-            last_input_in(lines).map(|t| t.to_rfc3339()),
-            Some("2026-11-23T10:05:46+00:00".into())
+            last_input_in(lines).map(|t| t.to_string()),
+            Some("2026-11-23T10:05:46Z".into())
         );
     }
 
