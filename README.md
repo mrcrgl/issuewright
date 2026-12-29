@@ -34,7 +34,7 @@ issuewright run --dry-run                                  # the queue, with rea
 issuewright run                                            # interactive mode, in tmux session "agents"
 issuewright status                                         # slots, sessions, queue, last poll
 issuewright status --tree                                  # the queue as trees of blockers
-issuewright watch                                          # live screen: sessions, pipeline, what needs you, events
+issuewright watch                                          # live screen: the work and its slots, what needs you, events
 ```
 
 `issuewright run` creates the `dispatch:*` labels in every configured repository. To release an issue, label it `dispatch:ready`.
@@ -80,12 +80,30 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 - the tabs (`Live`, `Stats`), the last poll, slots in use and sessions asking you;
 - the ready work by what it waits on: **qualified** (nothing in its way, it starts as slots free up), **behind work in flight** (it waits only on blockers that move on their own), and their sum, the work that gets done **without you**. Then what's **held** by stuck chains, the issues that **need you** (`dispatch:needs-input`), the ones **parked** with `status:blocked`, and those **in flight** (running, in CI, in review, merging);
 - today's numbers from the log: sessions started, PRs handed to CI, CI failures, approvals, closed issues, and handbacks to you. Next to them is a sparkline of busy slots over the last day, one character per half hour;
-- **1 Sessions:** the running sessions, those waiting for your answer first, then the oldest. A session waiting for you shows "asks you" with how long, and when issuewright will move its question to GitHub. The free slots share one line at the end, so the running sessions always fit;
-- **2 Pipeline:** the work in flight, closest to merged first (`merging`, `approved`, `changes-requested`, `review`, `ci`, `running`), each with how long ago issuewright's log last said something about it, so what sits still stands out. `review (you)` marks a PR in a repository without `auto_merge`, which waits for you. The title counts each stage;
-- **3 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there). `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
-- **4 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics don't show up in the pipeline;
+- **1 Work:** every issue that holds a slot, is in flight or waits for a slot, one line each: an icon for where it stands (below), the slot its session holds, the issue, for how long, and its title. The bottom border names the icons in use and counts them, and the title shows how many slots are taken. A red `!` marks a slot set aside because preparing it failed, with its last error. The free slots share one line, above the issues waiting for one. Ready issues behind a blocker aren't listed; the line with the ready work counts them. It fits half a screen: a title that is too long ends in `…`;
+- **2 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there), with when issuewright will move its question to GitHub. `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
+- **3 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics aren't listed under **Work**, except while a session checks one;
 - **Events:** the last lines of issuewright's log, in local time;
-- **5 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
+- **4 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
+
+The icons of **Work**, in the list's order:
+
+| Icon | The issue |
+|---|---|
+| `?` | Its session asks you and waits for your answer. |
+| `✗` | Its session ended: the window is gone. |
+| `»` | Merging: handed to GitHub's auto-merge. |
+| `✓` | Approved. |
+| `↺` | The review requested changes. |
+| `◆` | Waits for your review, in a repository without `auto_merge`. |
+| `◇` | In review; with a slot, a reviewer session is on it. |
+| `◐` | In CI. |
+| `◎` | An epic being checked. |
+| `●` | A session implements it. |
+| `·` | Its session is done, and its window about to close. |
+| `○` | Ready, waiting for pickup: it starts at the next free slot. |
+
+Within a phase, the oldest comes first. The time is how long ago the session started or asked you; without a running session, how long ago issuewright's log last said something about the issue, so what sits still stands out.
 
 `issuewright status --tree` prints the chains of blockers as trees. Each tree starts at the issue a chain ends at and lists the issues waiting on it, directly or through others. `+#12` names an issue's other open blockers, and "also held by" names other ends it waits on. The trees whose end won't move until you act come first; these ends are the `unblock` items of **Needs you**:
 
@@ -105,8 +123,8 @@ Keys:
 
 | Key | What it does |
 |---|---|
-| `Tab`, `Shift+Tab`, `1`–`4` | Pick a pane. |
-| `5` | The Stats tab; `Esc`, `Tab` or `1`–`4` go back. |
+| `Tab`, `Shift+Tab`, `1`–`3` | Pick a pane. |
+| `4` | The Stats tab; `Esc`, `Tab` or `1`–`3` go back. |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move the selection over the pane's issues. |
 | `Enter` | Switch your tmux client to the selected issue's session window. `watch` must run inside tmux. Come back with the tmux prefix and `L`. |
 | `o` | Open the issue or PR on GitHub. |

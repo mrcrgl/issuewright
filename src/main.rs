@@ -80,7 +80,7 @@ enum Cmd {
         #[arg(long)]
         no_tokens: bool,
     },
-    /// A live screen of sessions, the pipeline, and which issue holds which
+    /// A live screen of the work and its slots, and of which issue holds which
     /// others back. Reads issuewright's state; changes nothing.
     Watch,
     /// Print the settings and environment a session in this repo's slot gets.
