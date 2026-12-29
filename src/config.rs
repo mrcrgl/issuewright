@@ -137,7 +137,7 @@ pub struct Config {
     #[serde(default)]
     pub session: SessionConfig,
     /// The GitHub App reviewer sessions act as (`auto_merge`). Without it,
-    /// reviews are disabled.
+    /// only repositories with `review_without_app` get reviews.
     #[serde(default)]
     pub review_app: Option<ReviewAppConfig>,
     #[serde(rename = "repo")]
@@ -321,6 +321,12 @@ pub struct RepoConfig {
     /// (through GitHub's auto-merge while checks are pending). Off by default.
     #[serde(default)]
     pub auto_merge: bool,
+    /// Reviewer sessions act with the sessions' own token instead of the
+    /// review app's, even if one is configured, and post their verdict as a
+    /// review comment with a marker. GitHub doesn't count that as an
+    /// approval, and any session could post it. Off by default.
+    #[serde(default)]
+    pub review_without_app: bool,
     #[serde(default)]
     pub merge_method: MergeMethod,
     /// No new claims in this repository while this many of its issues wait
@@ -734,6 +740,7 @@ name = "o/c"
         assert_eq!(cfg.repos[0].max_in_ci, Some(6));
         assert_eq!(cfg.repos[1].max_in_ci, None);
         assert!(!cfg.repos[1].auto_merge);
+        assert!(!cfg.repos[0].review_without_app);
         assert_eq!(cfg.close_done_after_secs, Some(600));
     }
 

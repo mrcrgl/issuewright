@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::BlockerDone;
 use crate::model::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub blocker_done: BlockerDone,
     pub max_started_epics: Option<usize>,

@@ -13,15 +13,14 @@ flowchart TD
     B -- "yes, slot free" --> C["issuewright claims it<br/>dispatch:running<br/>resets a slot, opens a tmux window"]
     C --> D["Session reads issue, epic, blockers"]
     D --> E{"Is the issue<br/>really an epic?"}
-    E -- "yes" --> E1["Proposes type:epic and sub-issue links,<br/>links them once you confirm"] --> NI
+    E -- "yes" --> E1["Sets type:epic, links the sub-issues,<br/>asks you to release them"] --> NI
     E -- "no" --> SP{"Too big<br/>for one PR?"}
-    SP -- "yes" --> SP1{"You confirm<br/>the proposed split?"}
-    SP1 -- "no" --> NI
-    SP1 -- "yes" --> SP2["Creates the parts as sub-issues<br/>same labels + dispatch:ready<br/>removes dispatch:running"]
+    SP -- "yes" --> SP2["Splits it, comments why:<br/>creates the parts as sub-issues<br/>same labels + dispatch:ready<br/>removes dispatch:running"]
     SP2 --> SP3["issuewright closes the session at once;<br/>the issue is now an epic"]
     SP3 --> A2(["Each part runs this flow<br/>from dispatch:ready"])
-    SP -- "no" --> F{"Undeclared dependency,<br/>production step or<br/>open decision?"}
-    F -- "yes" --> NI
+    SP -- "no" --> F{"Undeclared dependency,<br/>production step, or open decision<br/>that can't be undone?"}
+    F -- "dependency" --> F1["Records its issue as a blocker,<br/>creating it if there is none<br/>dispatch:ready"] --> B
+    F -- "step or decision" --> NI
     F -- "no" --> G["Implements, builds and tests what changed"]
     G --> H["git push (plain, upstream preset)<br/>PR with Closes #N"]
     H --> H1["Comments the PR link<br/>dispatch:ci"]
@@ -29,24 +28,32 @@ flowchart TD
     K -. "hook couldn't decide:<br/>you close it, or<br/>close_done_after_secs elapsed" .-> K
     K --> I{"issuewright polls the PR's checks:<br/>CI green?"}
     I -- "still running" --> I
-    I -- "red, and a slot is free" --> I1["issuewright resumes the same conversation<br/>(another slot: transcript copied)<br/>with the failed checks; dispatch:running"]
+    I -- "red on a failure already handled" --> IW{"Unchanged for 15 minutes,<br/>no check running?"}
+    IW -- "no" --> I
+    IW -- "yes" --> NI
+    I -- "red on a new failure,<br/>and a slot is free" --> I1["issuewright resumes the same conversation<br/>(another slot: transcript copied)<br/>with the failed checks; dispatch:running"]
     I1 --> I2{"Own failure,<br/>under 3 rounds?"}
     I2 -- "yes" --> I3["Reads failed logs, fixes, pushes"] --> H1
     I2 -- "no" --> NI
-    I -- "green, and it is<br/>an epic's design" --> DS["dispatch:needs-input<br/>you merge the design PR to approve it"]
+    I4 -- "no, and it is<br/>an epic's design" --> DS["dispatch:needs-input<br/>you merge the design PR to approve it"]
     DS -- "merged: the epic's other<br/>sub-issues can start" --> W
     DS -. "you want changes: comment,<br/>dispatch:ready" .-> A
-    I -- "green, or no checks<br/>after 3 minutes" --> M["issuewright comments,<br/>dispatch:review"]
+    I -- "green, or no checks<br/>after 3 minutes" --> I4{"PR conflicts with<br/>the default branch?"}
+    I4 -- "GitHub still computing it" --> I4
+    I4 -- "yes, and a slot is free" --> I5["issuewright resumes the session that wrote it<br/>to rebase; dispatch:running"]
+    I5 --> H1
+    I4 -- "no, any other PR" --> M["issuewright comments,<br/>dispatch:review"]
 
     NI["dispatch:needs-input<br/>comment says why"] --> NI2(["You answer in the issue<br/>and set dispatch:ready"]) --> A
 
-    M --> N{"auto_merge on the repo<br/>and review app installed?"}
+    M --> N{"auto_merge on the repo<br/>and review app installed<br/>(or review_without_app)?"}
     N -- "no" --> O(["You review and merge the PR"])
-    N -. "yes" .-> R
+    N -. "yes" .-> R0
 
     subgraph RM ["Review and merge (auto_merge)"]
-        R["issuewright starts a reviewer session<br/>on the PR's head commit,<br/>acting as the review app"] --> S{"Verdict"}
-        S -- "approving review<br/>+ dispatch:approved" --> S1{"App's latest review<br/>approves that commit?"}
+        R0{"PR conflicts with the<br/>default branch by now?"} -- "no" --> R
+        R["issuewright starts a reviewer session<br/>on the PR's head commit,<br/>acting as the review app<br/>(or as you: review_without_app)"] --> S{"Verdict"}
+        S -- "approving review<br/>+ dispatch:approved" --> S1{"App's latest review (without the app:<br/>the sessions' latest marker)<br/>approves that commit?"}
         S1 -- "no" --> NI3
         S1 -- "yes" --> T["issuewright: gh pr merge --auto<br/>--match-head-commit, own token<br/>dispatch:merging<br/>(already green: merged at once)"]
         S -- "review requesting changes<br/>the author can fix" --> C1["dispatch:changes-requested<br/>findings on the PR and issue"]
@@ -64,6 +71,7 @@ flowchart TD
         V1 --> V2["Session rebases, resolves,<br/>force-pushes with lease<br/>dispatch:ci: CI, then a fresh review"]
     end
 
+    R0 -- "yes: no review yet" --> I5
     S2 -- "waits on its blockers; then a session<br/>rebases the open PR, re-checks it" --> B
     O --> W(["PR merged, issue closed by Closes #N"])
     V --> W
@@ -75,7 +83,7 @@ flowchart TD
     subgraph EPC ["Epic check (check_epics)"]
         EC --> EC1{"All acceptance<br/>criteria met?"}
         EC1 -- "yes" --> EC2(["Ticks them, comments evidence,<br/>closes the epic"])
-        EC1 -- "no" --> EC3{"You confirm<br/>follow-up issues?"}
+        EC1 -- "no" --> EC3{"Follow-ups without a decision<br/>that can't be undone?"}
         EC3 -- "yes" --> EC4(["Creates them as dispatch:ready<br/>sub-issues; they run this flow"])
         EC3 -- "no" --> EC5(["dispatch:needs-input<br/>open criteria on the epic"])
     end
@@ -83,25 +91,27 @@ flowchart TD
 
 ## One poll
 
-At start, issuewright warns about each `auto_merge` repository without the review app, with "Allow auto-merge" off, or without a rule requiring checks or reviews. Then, every `poll_interval_secs`, in this order. CI fixes and reviews claim slots before new issues: finishing work beats starting it.
+At start, issuewright warns about each `auto_merge` repository without the review app (unless `review_without_app` is on, which warns if the default branch requires approvals), with "Allow auto-merge" off, or without a rule requiring checks or reviews. Then, every `poll_interval_secs`, in this order. CI fixes and reviews claim slots before new issues: finishing work beats starting it.
 
 ```mermaid
 flowchart TD
-    P0(["Poll"]) --> P1["Snapshot: open issues with a dispatch:* label,<br/>their epics' sub-issues, blocker statuses<br/>(about 3 GraphQL points)"]
+    P0(["Poll"]) --> P0a["Check slots set aside as unhealthy,<br/>if due: 1, 2, 4, 8, then every 10 min;<br/>one that works is used again"]
+    P0a --> P1["Snapshot: open issues with a dispatch:* label,<br/>their epics' sub-issues, blocker statuses<br/>(about 3 GraphQL points)"]
     P1 --> P2["Close finished windows<br/>issue closed or split: at once<br/>end label reached: after close_done_after_secs"]
     P2 --> P3["Free slots of ended sessions"]
     P3 --> P3a{"Ended while<br/>dispatch:running?"}
     P3a -- "yes" --> P3b["dispatch:needs-input + comment"]
     P3a -- "no" --> P4
     P3b --> P4
-    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>(an epic's design: dispatch:needs-input)<br/>red: resume the session that pushed"]
+    P4["Merge PRs that live reviewer sessions approved"] --> P4a["Check CI of dispatch:ci PRs<br/>green: dispatch:review<br/>(an epic's design: dispatch:needs-input)<br/>green but conflicting: resume the session to rebase<br/>new failure: resume the session that pushed"]
     P4a --> P4b["Check dispatch:merging PRs<br/>conflicting: auto-merge off,<br/>resume the session to rebase"]
     P4b --> P4c["Sessions whose question waited question_timeout_secs:<br/>told to move it to GitHub and stop"]
-    P4c --> P5["Start reviews (auto_merge repos<br/>with the review app installed)<br/>for dispatch:review issues with no session"]
+    P4c --> P5["Start reviews (auto_merge repos<br/>with the review app installed<br/>or review_without_app)<br/>for dispatch:review issues with no session<br/>conflicting: resume the session to rebase instead"]
     P5 --> P5a["Start epic checks for epics<br/>whose sub-issues are all closed"]
     P5a --> P6["Schedule dispatch:ready issues"]
     P6 --> P7["Comment once on unresolvable blockers<br/>and on type:epic issues without sub-issues<br/>or without a design"]
-    P7 --> P7a["Claim free slots in scheduled order"]
+    P7 --> P7e["Read the open epics' progress,<br/>label them epic"]
+    P7e --> P7a["Claim free slots in scheduled order"]
     P7a --> P8["Write status.json for issuewright status"]
     P8 --> P0
 ```

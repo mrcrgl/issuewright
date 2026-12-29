@@ -37,6 +37,9 @@ pub const TYPE_EPIC: &str = "type:epic";
 /// Marks the sub-issue whose PR is the epic's design. You merge that PR
 /// yourself; the epic's other sub-issues wait for it.
 pub const TYPE_DESIGN: &str = "type:design";
+/// Set by issuewright on every open issue with sub-issues, to find epics by
+/// label.
+pub const EPIC: &str = "epic";
 pub const STATUS_IN_PROGRESS: &str = "status:in-progress";
 pub const STATUS_REVIEW: &str = "status:review";
 

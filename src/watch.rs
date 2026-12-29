@@ -1,9 +1,9 @@
 //! `issuewright watch`: a screen to keep open beside the daemon. It shows the
-//! running sessions, the work in flight, and everything that needs you: the
+//! running sessions, the work in flight, the epics, and everything that needs you: the
 //! questions, the reviews that are yours, and the ends of chains of blockers
 //! that won't move until you act, those that free the most work first.
 //!
-//! Its Stats tab (`4`) shows throughput and efficiency per day, from the
+//! Its Stats tab (`5`) shows throughput and efficiency per day, from the
 //! daemon's log and the slots' transcripts (see [`crate::stats`]).
 //!
 //! It reads only what the daemon writes (`status.json`, the slot locks, the
@@ -27,6 +27,7 @@ use ratatui::widgets::{Bar, BarChart, BarGroup, Block, Paragraph, Row, Table, Wr
 use crate::config::Config;
 use crate::graph::{self, End, Stall};
 use crate::model::*;
+use crate::slot_health::{self, UnhealthySlot};
 use crate::state::{Kind, SlotLock, State, Status, Waiting};
 use crate::stats::{self, Day, Tokens};
 use crate::tmux;
@@ -47,6 +48,7 @@ const LOG_TAIL: u64 = 1 << 20;
 struct View {
     status: Status,
     locks: Vec<SlotLock>,
+    unhealthy: Vec<UnhealthySlot>,
     windows: Option<BTreeSet<String>>,
     stalls: Vec<Stall>,
     error: Option<String>,
@@ -82,10 +84,14 @@ impl View {
                 Some(format!("{e:#}")),
             ),
         };
+        let unhealthy = State::open(cfg.state_dir())
+            .and_then(|s| s.unhealthy_slots())
+            .unwrap_or_default();
         let stalls = graph::analyze(&status.graph, &status.plan);
         Self {
             status,
             locks,
+            unhealthy,
             windows: tmux::window_ids(),
             stalls,
             error,
@@ -295,7 +301,7 @@ impl Rows {
     }
 }
 
-const PANES: [&str; 3] = ["Sessions", "Pipeline", "Needs you"];
+const PANES: [&str; 4] = ["Sessions", "Pipeline", "Needs you", "Epics"];
 
 #[derive(Default)]
 struct App {
@@ -303,10 +309,10 @@ struct App {
     stats_tab: bool,
     focus: usize,
     /// The selected issue of each pane.
-    sel: [Option<IssueRef>; 3],
-    scroll: [u16; 3],
+    sel: [Option<IssueRef>; PANES.len()],
+    scroll: [u16; PANES.len()],
     /// Visible lines of each pane at the last draw.
-    height: [u16; 3],
+    height: [u16; PANES.len()],
     message: Option<(String, Instant)>,
 }
 
@@ -338,10 +344,12 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
     let mut app = App::default();
     let mut stats = StatsTab::default();
     loop {
+        let asks = asks(cfg, &view);
         let panes = [
             session_rows(cfg, &view),
             pipeline_rows(cfg, &view),
-            needs_you_rows(cfg, &view),
+            needs_you_rows(&view, &asks),
+            epic_rows(&view, &asks),
         ];
         if app.stats_tab {
             stats.refresh(cfg);
@@ -363,11 +371,11 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(());
                     }
-                    KeyCode::Char(c @ '1'..='3') => {
+                    KeyCode::Char(c @ '1'..='4') => {
                         app.stats_tab = false;
                         app.focus = c as usize - '1' as usize;
                     }
-                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('4') => {
+                    KeyCode::Esc | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('5') => {
                         app.stats_tab = false
                     }
                     KeyCode::Char('r') => stats.loaded = None,
@@ -382,8 +390,8 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                 }
                 KeyCode::Tab => app.focus = (p + 1) % PANES.len(),
                 KeyCode::BackTab => app.focus = (p + PANES.len() - 1) % PANES.len(),
-                KeyCode::Char(c @ '1'..='3') => app.focus = c as usize - '1' as usize,
-                KeyCode::Char('4') => app.stats_tab = true,
+                KeyCode::Char(c @ '1'..='4') => app.focus = c as usize - '1' as usize,
+                KeyCode::Char('5') => app.stats_tab = true,
                 KeyCode::Down | KeyCode::Char('j') => app.select(&panes[p], p, 1),
                 KeyCode::Up | KeyCode::Char('k') => app.select(&panes[p], p, -1),
                 KeyCode::PageDown | KeyCode::Char(' ') => app.select(&panes[p], p, page),
@@ -456,14 +464,16 @@ fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn draw(f: &mut Frame, cfg: &Config, v: &View, panes: &[Rows; 3], app: &mut App) {
+fn draw(f: &mut Frame, cfg: &Config, v: &View, panes: &[Rows; PANES.len()], app: &mut App) {
     let slots: usize = cfg.repos.iter().map(|r| r.slots).sum();
     let top = (panes[0].lines.len().max(panes[1].lines.len()).max(1) as u16 + 2).min(14);
     let header = header_lines(cfg, v, slots);
-    let [head, upper, deps, events, footer] = Layout::vertical([
+    let epics = (panes[3].lines.len().max(1) as u16 + 2).min(8);
+    let [head, upper, deps, epics, events, footer] = Layout::vertical([
         Constraint::Length(header.len() as u16),
         Constraint::Length(top),
         Constraint::Min(5),
+        Constraint::Length(epics),
         Constraint::Length(EVENTS as u16 + 2),
         Constraint::Length(1),
     ])
@@ -497,8 +507,9 @@ fn draw(f: &mut Frame, cfg: &Config, v: &View, panes: &[Rows; 3], app: &mut App)
             ),
         ],
         needs_title,
+        vec![format!(" 4 Epics  {} ", v.status.epics.len()).into()],
     ];
-    for (i, area) in [sessions, pipe, deps].into_iter().enumerate() {
+    for (i, area) in [sessions, pipe, deps, epics].into_iter().enumerate() {
         pane(f, area, titles[i].clone(), &panes[i], app, i);
     }
     f.render_widget(
@@ -746,7 +757,8 @@ fn sparkline(
 }
 
 /// The busy slots, those asking you first, then the oldest; the free ones
-/// in one line at the end, so the active sessions always fit.
+/// in one line at the end, so the active sessions always fit, after those set
+/// aside because preparing them failed.
 fn session_rows(cfg: &Config, v: &View) -> Rows {
     let mut out = Rows::default();
     let mut busy: Vec<&SlotLock> = v.locks.iter().collect();
@@ -804,6 +816,23 @@ fn session_rows(cfg: &Config, v: &View) -> Rows {
             }),
         );
     }
+    let mut set_aside = 0;
+    for r in &cfg.repos {
+        for u in slot_health::set_aside(r, &v.locks, &v.unhealthy) {
+            set_aside += 1;
+            out.push(
+                Line::from(vec![
+                    Span::raw(format!("{:<w$} {} ", v.repo(r.short()), u.slot)),
+                    Span::styled(
+                        format!("unhealthy {} ", ago(u.since)),
+                        Style::new().red().bold(),
+                    ),
+                    Span::styled(u.error.clone(), dim()),
+                ]),
+                None,
+            );
+        }
+    }
     let free: Vec<String> = cfg
         .repos
         .iter()
@@ -812,14 +841,15 @@ fn session_rows(cfg: &Config, v: &View) -> Rows {
                 .locks
                 .iter()
                 .filter(|l| l.repo.eq_ignore_ascii_case(&r.name))
-                .count();
+                .count()
+                + slot_health::set_aside(r, &v.locks, &v.unhealthy).len();
             let n = r.slots.saturating_sub(used);
             let name = v.repo(r.short()).to_string();
             (n > 0).then(|| if n > 1 { format!("{name} ×{n}") } else { name })
         })
         .collect();
     if !free.is_empty() {
-        let n: usize = cfg.repos.iter().map(|r| r.slots).sum::<usize>() - v.locks.len();
+        let n: usize = cfg.repos.iter().map(|r| r.slots).sum::<usize>() - v.locks.len() - set_aside;
         out.push(
             Line::from(vec![
                 Span::styled(
@@ -846,8 +876,10 @@ fn title_of(v: &View, r: &IssueRef) -> String {
     v.status
         .graph
         .iter()
-        .find(|n| n.issue.key() == r.key())
-        .map(|n| n.title.clone())
+        .map(|n| (&n.issue, &n.title))
+        .chain(v.status.epics.iter().map(|e| (&e.issue, &e.title)))
+        .find(|(i, _)| i.key() == r.key())
+        .map(|(_, t)| t.clone())
         .unwrap_or_default()
 }
 
@@ -877,6 +909,11 @@ fn reviewed_by_you<'a>(cfg: &'a Config) -> impl Fn(&IssueRef) -> bool + 'a {
     }
 }
 
+/// In the pipeline at the stage `label`. Epics have a pane of their own.
+fn in_stage(n: &graph::Node, label: &str) -> bool {
+    n.has(label) && n.state == IssueState::Open && !n.has(NEEDS_INPUT) && n.progress.is_none()
+}
+
 fn pipeline_rows(cfg: &Config, v: &View) -> Rows {
     let mut out = Rows::default();
     if v.status.graph.is_empty() && !v.status.plan.entries.is_empty() {
@@ -891,7 +928,7 @@ fn pipeline_rows(cfg: &Config, v: &View) -> Rows {
         .status
         .graph
         .iter()
-        .filter(|n| STAGES.iter().any(|(l, _)| n.has(l)))
+        .filter(|n| STAGES.iter().any(|(l, _)| in_stage(n, l)))
         .map(|n| v.name(&n.issue).chars().count().min(NAME_MAX))
         .max()
         .unwrap_or(0);
@@ -900,7 +937,7 @@ fn pipeline_rows(cfg: &Config, v: &View) -> Rows {
             .status
             .graph
             .iter()
-            .filter(|n| n.has(label) && n.state == IssueState::Open && !n.has(NEEDS_INPUT))
+            .filter(|n| in_stage(n, label))
             .collect();
         // Oldest first: what sat longest is at the top of its stage.
         here.sort_by_key(|n| v.last_event(&n.issue));
@@ -938,12 +975,7 @@ fn pipeline_counts(v: &View) -> String {
     STAGES
         .iter()
         .filter_map(|(label, _)| {
-            let n = v
-                .status
-                .graph
-                .iter()
-                .filter(|n| n.has(label) && n.state == IssueState::Open && !n.has(NEEDS_INPUT))
-                .count();
+            let n = v.status.graph.iter().filter(|n| in_stage(n, label)).count();
             (n > 0).then(|| format!("{n} {}", label.trim_start_matches("dispatch:")))
         })
         .collect::<Vec<_>>()
@@ -1040,9 +1072,10 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
             }
             End::Dead => format!("closed as not planned: drop it from the blockers of {held}"),
             End::Parked => "status:blocked: remove the label once it can go".into(),
-            End::Skipped(r) if r.starts_with("epic") => {
-                format!("an epic as blocker: point {held} at its sub-issues, or close it once done")
-            }
+            End::Epic(p) => format!(
+                "epic {}/{} done, nothing in it moves: release or answer its sub-issues",
+                p.closed, p.total
+            ),
             End::Skipped(r) => format!("skipped ({r})"),
             End::Unresolvable(w) => {
                 format!("can't be looked up ({w}): fix the reference in {held}")
@@ -1064,6 +1097,35 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
             window: None,
         });
     }
+    // An epic that stands still only because of something listed anyway
+    // needs no line of its own.
+    let covered: BTreeSet<_> = v
+        .stalls
+        .iter()
+        .filter(|s| matches!(s.end, End::Epic(_)))
+        .filter(|s| {
+            out.iter()
+                .any(|a| a.issue.key() != s.at.key() && within(v, &a.issue, &s.at))
+        })
+        .map(|s| s.at.key())
+        .collect();
+    out.retain(|a| a.tag != "unblock" || !covered.contains(&a.issue.key()));
+    // Without an epic check, closing a finished epic is up to you.
+    let checked = |r: &IssueRef| cfg.check_epics && cfg.repo(&r.repo).is_some();
+    for e in &v.status.epics {
+        let known = out.iter().any(|a| a.issue.key() == e.issue.key());
+        if e.progress.all_closed() && !checked(&e.issue) && !known {
+            out.push(Ask {
+                tag: "close",
+                style: Style::new().yellow().bold(),
+                issue: e.issue.clone(),
+                frees: frees(&e.issue),
+                since: None,
+                what: "all its sub-issues are closed: check the epic and close it".into(),
+                window: None,
+            });
+        }
+    }
     out.sort_by(|a, b| {
         b.frees
             .cmp(&a.frees)
@@ -1074,9 +1136,122 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
     out
 }
 
-fn needs_you_rows(cfg: &Config, v: &View) -> Rows {
+/// Whether `r` is the epic `e`, or below it in the tree of sub-issues.
+fn within(v: &View, r: &IssueRef, e: &IssueRef) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut at = Some(r.clone());
+    while let Some(r) = at {
+        if r.key() == e.key() {
+            return true;
+        }
+        if !seen.insert(r.key()) {
+            return false;
+        }
+        let epic = v.status.epics.iter().find(|x| x.issue.key() == r.key());
+        let node = v.status.graph.iter().find(|x| x.issue.key() == r.key());
+        at = epic
+            .and_then(|x| x.parent.clone())
+            .or_else(|| node.and_then(|x| x.epic.clone()));
+    }
+    false
+}
+
+/// `width` characters, filled by the share of sub-issues done.
+fn progress_bar(p: &graph::Progress, width: usize) -> String {
+    let full = (p.closed as usize * width) / (p.total.max(1) as usize);
+    let full = full.min(width);
+    format!("{}{}", "█".repeat(full), "░".repeat(width - full))
+}
+
+/// The open epics with their progress, those that wait on you first and in
+/// red: `asks` names the epic or something in it.
+fn epic_rows(v: &View, asks: &[Ask]) -> Rows {
     let mut out = Rows::default();
-    let asks = asks(cfg, v);
+    let mut epics: Vec<(&graph::EpicNode, Vec<&Ask>)> = v
+        .status
+        .epics
+        .iter()
+        .map(|e| {
+            let mine = asks
+                .iter()
+                .filter(|a| within(v, &a.issue, &e.issue))
+                .collect();
+            (e, mine)
+        })
+        .collect();
+    epics.sort_by_key(|(e, mine)| (mine.is_empty(), e.issue.key()));
+    let w = epics
+        .iter()
+        .map(|(e, _)| v.name(&e.issue).chars().count().min(NAME_MAX))
+        .max()
+        .unwrap_or(0);
+    for (e, mine) in epics {
+        let p = &e.progress;
+        let subs = |want: &dyn Fn(&graph::Node) -> bool| {
+            v.status
+                .graph
+                .iter()
+                .filter(|n| n.epic.as_ref().is_some_and(|x| x.key() == e.issue.key()) && want(n))
+                .count()
+        };
+        let flying = subs(&|n| STAGES.iter().any(|(l, _)| in_stage(n, l)));
+        let ready = subs(&|n| n.state == IssueState::Open && n.has(READY));
+        let checking = v
+            .locks
+            .iter()
+            .any(|l| l.kind == Kind::EpicCheck && l.issue.key() == e.issue.key());
+        let mut now = Vec::new();
+        if checking {
+            now.push("being checked".to_string());
+        }
+        for (n, what) in [(flying, "in flight"), (ready, "ready")] {
+            if n > 0 {
+                now.push(format!("{n} {what}"));
+            }
+        }
+        let red = Style::new().red().bold();
+        let mut spans = vec![
+            Span::styled(
+                format!("{:<w$} ", clip(&v.name(&e.issue), NAME_MAX)),
+                if mine.is_empty() {
+                    Style::new().bold()
+                } else {
+                    red
+                },
+            ),
+            Span::styled(progress_bar(p, 10), Style::new().green()),
+            Span::raw(format!(
+                " {:<26}",
+                format!("{}/{} sub-issues done", p.closed, p.total)
+            )),
+        ];
+        if !mine.is_empty() {
+            let what: Vec<String> = mine
+                .iter()
+                .map(|a| format!("{} {}", a.tag, v.rel(&a.issue, &e.issue)))
+                .collect();
+            spans.push(Span::styled(
+                format!("waits on you: {}  ", what.join(", ")),
+                red,
+            ));
+        }
+        if !now.is_empty() {
+            spans.push(Span::styled(
+                format!("{}  ", now.join(" · ")),
+                Style::new().cyan(),
+            ));
+        }
+        spans.push(Span::styled(e.title.clone(), dim()));
+        out.push(Line::from(spans), target(&e.issue));
+    }
+    if out.lines.is_empty() {
+        out.push(Line::styled("no open epics", dim()), None);
+    }
+    out
+}
+
+fn needs_you_rows(v: &View, asks: &[Ask]) -> Rows {
+    let mut out = Rows::default();
     let w = asks
         .iter()
         .map(|a| v.name(&a.issue).chars().count().min(NAME_MAX))
@@ -1104,8 +1279,8 @@ fn needs_you_rows(cfg: &Config, v: &View) -> Rows {
         out.push(
             Line::from(spans),
             Some(Target {
-                issue: a.issue,
-                window: a.window,
+                issue: a.issue.clone(),
+                window: a.window.clone(),
             }),
         );
     }
@@ -1259,9 +1434,9 @@ fn tabs(stats: bool) -> Vec<Span<'static>> {
         }
     };
     vec![
-        tab(" Live 1-3 ", !stats),
+        tab(" Live 1-4 ", !stats),
         " ".into(),
-        tab(" Stats 4 ", stats),
+        tab(" Stats 5 ", stats),
         "  ".into(),
     ]
 }
@@ -1361,7 +1536,7 @@ fn draw_stats(f: &mut Frame, s: &StatsTab, app: &App) {
             Line::styled(m.clone(), Style::new().yellow())
         }
         _ => Line::styled(
-            "q quit · 1-3 or Esc back to the live panes · r reload · lead: first claim to approval · CI: to CI until green or red, queue included",
+            "q quit · 1-4 or Esc back to the live panes · r reload · lead: first claim to approval · CI: to CI until green or red, queue included",
             dim(),
         ),
     };
@@ -1374,7 +1549,7 @@ fn footer_line(f: &mut Frame, area: Rect, app: &App) {
             Line::styled(m.clone(), Style::new().yellow())
         }
         _ => Line::styled(
-            "q quit · Tab/1-3 pane · 4 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session · o open on GitHub · r reload",
+            "q quit · Tab/1-4 pane · 5 Stats tab · ↑↓ jk PgUp PgDn g G select · Enter go to session · o open on GitHub · r reload",
             dim(),
         ),
     };
@@ -1466,5 +1641,171 @@ hint: a continuation line
         assert_eq!(p(&["app-one", "apple"]), "");
         assert_eq!(p(&["acme-api"]), "");
         assert_eq!(p(&[]), "");
+    }
+
+    fn view(status: Status) -> View {
+        View {
+            stalls: graph::analyze(&status.graph, &status.plan),
+            status,
+            locks: vec![],
+            windows: None,
+            error: None,
+            waiting: BTreeMap::new(),
+            unhealthy: vec![],
+            question_timeout: 0,
+            log: vec![],
+            prefix: String::new(),
+        }
+    }
+
+    fn config(extra: &str) -> Config {
+        toml::from_str(&format!(
+            "{extra}\n[[repo]]\nname = \"o/a\"\nauto_merge = true\n"
+        ))
+        .unwrap()
+    }
+
+    fn node(number: u64, label: &str, epic: Option<u64>, blockers: &[u64]) -> graph::Node {
+        graph::Node {
+            issue: IssueRef::new("o/a", number),
+            title: format!("t{number}"),
+            state: IssueState::Open,
+            labels: vec![label.into()],
+            done: false,
+            epic: epic.map(|e| IssueRef::new("o/a", e)),
+            blockers: blockers.iter().map(|b| IssueRef::new("o/a", *b)).collect(),
+            unresolved: None,
+            lacks_design: false,
+            progress: None,
+        }
+    }
+
+    fn epic(number: u64, closed: u64, total: u64, moving: bool) -> graph::EpicNode {
+        graph::EpicNode {
+            issue: IssueRef::new("o/a", number),
+            title: format!("e{number}"),
+            parent: None,
+            progress: graph::Progress {
+                total,
+                closed,
+                moving,
+            },
+        }
+    }
+
+    fn text(rows: &Rows) -> Vec<String> {
+        rows.lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    fn is_red(l: &Line) -> bool {
+        l.spans.iter().any(|s| s.style.fg == Some(Color::Red))
+    }
+
+    #[test]
+    fn an_epic_is_red_only_when_something_in_it_waits_on_you() {
+        let cfg = config("");
+        let mut blocker = node(1, "", None, &[]);
+        blocker.labels.clear();
+        blocker.progress = Some(epic(1, 3, 12, true).progress);
+        let v = view(Status {
+            graph: vec![
+                blocker,
+                node(11, RUNNING, Some(1), &[]),
+                node(12, READY, Some(1), &[]),
+                node(30, READY, None, &[1]),
+                node(21, NEEDS_INPUT, Some(2), &[]),
+            ],
+            epics: vec![epic(1, 3, 12, true), epic(2, 0, 4, false)],
+            ..Status::default()
+        });
+        let asks = asks(&cfg, &v);
+        assert_eq!(asks.len(), 1);
+        assert_eq!((asks[0].tag, asks[0].issue.number), ("answer", 21));
+
+        let rows = epic_rows(&v, &asks);
+        let t = text(&rows);
+        assert!(t[0].starts_with("a#2 "), "{t:?}");
+        assert!(t[0].contains("waits on you: answer #21"), "{t:?}");
+        assert!(is_red(&rows.lines[0]));
+        assert!(t[1].contains("3/12 sub-issues done"), "{t:?}");
+        assert!(t[1].contains("1 in flight · 1 ready"), "{t:?}");
+        assert!(!is_red(&rows.lines[1]));
+    }
+
+    #[test]
+    fn a_blocking_epic_asks_you_once_and_only_when_nothing_moves() {
+        let cfg = config("");
+        let status = |child: &str| {
+            let mut blocker = node(1, "", None, &[]);
+            blocker.progress = Some(epic(1, 0, 2, false).progress);
+            Status {
+                graph: vec![
+                    blocker,
+                    node(11, child, Some(1), &[]),
+                    node(30, READY, None, &[1]),
+                ],
+                epics: vec![epic(1, 0, 2, false)],
+                ..Status::default()
+            }
+        };
+        let tags = |s: Status| -> Vec<(&str, u64)> {
+            asks(&cfg, &view(s))
+                .iter()
+                .map(|a| (a.tag, a.issue.number))
+                .collect()
+        };
+        assert_eq!(tags(status("")), [("unblock", 1)]);
+        assert_eq!(tags(status(NEEDS_INPUT)), [("answer", 11)]);
+    }
+
+    #[test]
+    fn a_finished_epic_is_yours_to_close_without_epic_checks() {
+        let status = Status {
+            epics: vec![epic(1, 2, 2, true)],
+            ..Status::default()
+        };
+        let v = view(status);
+        assert!(asks(&config(""), &v).is_empty());
+        let a = asks(&config("check_epics = false"), &v);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].tag, "close");
+        assert!(is_red(&epic_rows(&v, &a).lines[0]));
+    }
+
+    #[test]
+    fn epics_leave_the_pipeline() {
+        let mut e = node(1, RUNNING, None, &[]);
+        e.progress = Some(epic(1, 2, 2, true).progress);
+        let v = view(Status {
+            graph: vec![e, node(5, RUNNING, None, &[])],
+            ..Status::default()
+        });
+        assert_eq!(pipeline_counts(&v), "1 running");
+        assert_eq!(pipeline_rows(&config(""), &v).lines.len(), 1);
+    }
+
+    #[test]
+    fn all_panes_are_drawn() {
+        let cfg = config("");
+        let v = view(Status {
+            graph: vec![node(21, NEEDS_INPUT, Some(2), &[])],
+            epics: vec![epic(2, 1, 4, false)],
+            ..Status::default()
+        });
+        let asks = asks(&cfg, &v);
+        let panes = [
+            session_rows(&cfg, &v),
+            pipeline_rows(&cfg, &v),
+            needs_you_rows(&v, &asks),
+            epic_rows(&v, &asks),
+        ];
+        let backend = ratatui::backend::TestBackend::new(120, 36);
+        let mut term = ratatui::Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &cfg, &v, &panes, &mut App::default()))
+            .unwrap();
+        let screen = term.backend().to_string();
+        for want in ["3 Needs you", "4 Epics  1", "1/4 sub-issues done", "Events"] {
+            assert!(screen.contains(want), "{want} not in\n{screen}");
+        }
     }
 }

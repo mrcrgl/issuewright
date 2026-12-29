@@ -150,7 +150,7 @@ mod tests {
         design.labels = vec![TYPE_DESIGN.into(), NEEDS_INPUT.into()];
         let s = snap(&[TYPE_EPIC], vec![design.clone(), part.clone()]);
         assert!(claimed(&s).is_empty());
-        let stalls = graph::analyze(&graph::build(&s, &policy()), &plan(&s));
+        let stalls = graph::analyze(&graph::build(&s, &policy(), &[]), &plan(&s));
         assert_eq!(
             (stalls[0].at.number, &stalls[0].end),
             (11, &End::NeedsInput)
@@ -176,7 +176,7 @@ mod tests {
             let s = snap(&[TYPE_EPIC], subs);
             assert!(claimed(&s).is_empty());
             assert_eq!(missing(&s), [IssueRef::new(REPO, 10)]);
-            let nodes = graph::build(&s, &policy());
+            let nodes = graph::build(&s, &policy(), &[]);
             let stalls = graph::analyze(&nodes, &plan(&s));
             assert_eq!(stalls.len(), 1);
             assert_eq!((stalls[0].at.number, stalls[0].held), (10, 2));
