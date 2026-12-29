@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::BlockerDone;
 use crate::model::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Policy {
     pub blocker_done: BlockerDone,
     pub max_started_epics: Option<usize>,
@@ -177,6 +177,12 @@ fn blocker_reason(
     unresolvable: &mut Vec<Unresolvable>,
 ) -> Option<String> {
     let mut reasons = Vec::new();
+    if let Some(epic) = issue.parent.as_ref().filter(|_| issue.lacks_design) {
+        reasons.push(format!(
+            "epic {} has no design ({TYPE_DESIGN} sub-issue)",
+            epic.short()
+        ));
+    }
     for b in issue.blockers() {
         if let Some(why) = snap.unresolved.get(&b.key()) {
             unresolvable.push(Unresolvable {
@@ -488,6 +494,7 @@ mod tests {
             sub_issues_completed: 0,
             native_blockers: vec![],
             body_blockers: vec![],
+            lacks_design: false,
         }
     }
 

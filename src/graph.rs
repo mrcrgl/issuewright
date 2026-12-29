@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::github::IssueBrief;
 use crate::model::*;
 use crate::scheduler::{Plan, Policy, Verdict, blocker_done};
 
@@ -34,6 +35,95 @@ pub struct Node {
     /// Why issuewright couldn't look this blocker up.
     #[serde(default)]
     pub unresolved: Option<String>,
+    /// An epic whose sub-issues wait because it has no design issue.
+    #[serde(default)]
+    pub lacks_design: bool,
+    /// Its progress, when it is an epic.
+    #[serde(default)]
+    pub progress: Option<Progress>,
+}
+
+/// How far an epic is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub total: u64,
+    pub closed: u64,
+    /// Goes on without you: a sub-issue (of a sub-epic, too) is released or in
+    /// flight, or all are closed and the epic check comes next.
+    pub moving: bool,
+}
+
+impl Progress {
+    pub fn all_closed(&self) -> bool {
+        self.closed >= self.total
+    }
+}
+
+/// An open issue with sub-issues.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EpicNode {
+    pub issue: IssueRef,
+    pub title: String,
+    /// The epic it is itself a sub-issue of.
+    #[serde(default)]
+    pub parent: Option<IssueRef>,
+    pub progress: Progress,
+}
+
+/// The open epics among `briefs`, with what `snap` knows of their sub-issues.
+pub fn epics<'a>(
+    snap: &Snapshot,
+    briefs: impl IntoIterator<Item = &'a IssueBrief>,
+) -> Vec<EpicNode> {
+    let briefs: Vec<&IssueBrief> = briefs
+        .into_iter()
+        .filter(|b| b.state == IssueState::Open && b.sub_issues > 0)
+        .collect();
+    let parents: BTreeMap<Key, Key> = briefs
+        .iter()
+        .filter_map(|b| Some((b.r.key(), b.parent.as_ref()?.key())))
+        .collect();
+    // Every epic above something that moves on its own.
+    let mut moving: BTreeSet<Key> = BTreeSet::new();
+    let moves = |s: &IssueStatus| {
+        s.state == IssueState::Open
+            && !s.has_label(NEEDS_INPUT)
+            && !s.has_label(STATUS_BLOCKED)
+            && ALL_LABELS.iter().any(|l| s.has_label(l))
+    };
+    let from_issues = snap
+        .issues
+        .iter()
+        .filter(|i| i.sub_issue_count == 0 && !i.lacks_design && moves(&i.status))
+        .filter_map(|i| i.parent.as_ref().map(IssueRef::key));
+    let all_closed = briefs
+        .iter()
+        .filter(|b| {
+            b.open_sub_issues() == 0 && !b.has_label(NEEDS_INPUT) && !b.has_label(STATUS_BLOCKED)
+        })
+        .map(|b| b.r.key());
+    for start in from_issues.chain(all_closed) {
+        let mut at = Some(start);
+        while let Some(k) = at {
+            at = parents.get(&k).cloned();
+            if !moving.insert(k) {
+                break;
+            }
+        }
+    }
+    briefs
+        .iter()
+        .map(|b| EpicNode {
+            issue: b.r.clone(),
+            title: b.title.clone(),
+            parent: b.parent.clone(),
+            progress: Progress {
+                total: b.sub_issues,
+                closed: b.sub_issues_closed,
+                moving: moving.contains(&b.r.key()),
+            },
+        })
+        .collect()
 }
 
 impl Node {
@@ -52,7 +142,15 @@ impl Node {
 }
 
 /// The graph of `snap`'s `dispatch:*` issues and their blockers.
-pub fn build(snap: &Snapshot, policy: &Policy) -> Vec<Node> {
+pub fn build(snap: &Snapshot, policy: &Policy, epics: &[EpicNode]) -> Vec<Node> {
+    let progress: BTreeMap<Key, Progress> =
+        epics.iter().map(|e| (e.issue.key(), e.progress)).collect();
+    // Blockers carry no parent of their own in the snapshot.
+    let parent: BTreeMap<Key, &IssueRef> = snap
+        .epics
+        .values()
+        .flat_map(|e| e.sub_issues.iter().map(|s| (s.r.key(), &e.status.r)))
+        .collect();
     let keep = |labels: &[String]| {
         labels
             .iter()
@@ -66,15 +164,21 @@ pub fn build(snap: &Snapshot, policy: &Policy) -> Vec<Node> {
         state: s.state,
         labels: keep(&s.labels),
         done: blocker_done(s, policy),
-        epic: None,
+        epic: parent.get(&s.r.key()).map(|p| (*p).clone()),
         blockers: vec![],
         unresolved: None,
+        lacks_design: false,
+        progress: progress.get(&s.r.key()).copied(),
     };
     let mut out: BTreeMap<Key, Node> = BTreeMap::new();
     for i in &snap.issues {
         let mut n = node(&i.status);
         n.epic = i.parent.clone();
         n.blockers = i.blockers();
+        // `blockers` never names the parent; here the epic itself is what
+        // the issue waits on.
+        n.blockers
+            .extend(i.parent.clone().filter(|_| i.lacks_design));
         out.insert(i.r().key(), n);
     }
     for p in &snap.prs {
@@ -95,6 +199,8 @@ pub fn build(snap: &Snapshot, policy: &Policy) -> Vec<Node> {
             epic: None,
             blockers: vec![],
             unresolved: Some(why.to_string()),
+            lacks_design: false,
+            progress: None,
         };
         let n = match (snap.unresolved.get(&b.key()), snap.status(&b)) {
             (Some(why), _) => unresolved(why),
@@ -102,6 +208,11 @@ pub fn build(snap: &Snapshot, policy: &Policy) -> Vec<Node> {
             (None, None) => unresolved("not found"),
         };
         out.insert(b.key(), n);
+    }
+    for i in snap.issues.iter().filter(|i| i.lacks_design) {
+        if let Some(n) = i.parent.as_ref().and_then(|p| out.get_mut(&p.key())) {
+            n.lacks_design = true;
+        }
     }
     out.into_values().collect()
 }
@@ -117,6 +228,8 @@ pub enum End {
     NeedsInput,
     /// `status:blocked`.
     Parked,
+    /// An open epic; it's done once its sub-issues are.
+    Epic(Progress),
     /// Ready, but the scheduler skips it.
     Skipped(String),
     /// Open without a `dispatch:*` label: nothing starts it.
@@ -124,6 +237,8 @@ pub enum End {
     /// Closed as not planned or duplicate: it will never be done.
     Dead,
     Unresolvable(String),
+    /// An epic without a design issue, which its sub-issues wait for.
+    NoDesign,
     /// Ready issues that wait on each other.
     Cycle(Vec<IssueRef>),
 }
@@ -131,17 +246,22 @@ pub enum End {
 impl End {
     /// Moves on without you.
     pub fn flows(&self) -> bool {
-        matches!(self, End::Moving(_) | End::Queued(_))
+        match self {
+            End::Moving(_) | End::Queued(_) => true,
+            End::Epic(p) => p.moving,
+            _ => false,
+        }
     }
 
     /// A one-character sign for the kind of end.
     pub fn mark(&self) -> &'static str {
         match self {
             End::Moving(_) => "●",
+            End::Epic(p) if p.moving => "●",
             End::Queued(_) => "◌",
             End::NeedsInput => "?",
-            End::Parked | End::Skipped(_) => "‖",
-            End::Unowned | End::Dead | End::Unresolvable(_) | End::Cycle(_) => "✖",
+            End::Parked | End::Skipped(_) | End::Epic(_) => "‖",
+            End::Unowned | End::Dead | End::Unresolvable(_) | End::NoDesign | End::Cycle(_) => "✖",
         }
     }
 
@@ -152,10 +272,21 @@ impl End {
             End::Queued(Some(w)) => format!("ready, waits: {w}"),
             End::NeedsInput => format!("{NEEDS_INPUT}: waits for your answer"),
             End::Parked => format!("{STATUS_BLOCKED}: parked by hand"),
+            End::Epic(p) => format!(
+                "epic, {}/{} sub-issues done{}",
+                p.closed,
+                p.total,
+                if p.moving {
+                    ""
+                } else {
+                    ": none of the open ones moves on its own"
+                }
+            ),
             End::Skipped(s) => format!("ready but skipped: {s}"),
             End::Unowned => "open without a dispatch:* label: nothing will start it".into(),
             End::Dead => "closed as not planned: never counts as done".into(),
             End::Unresolvable(w) => format!("can't be looked up ({w})"),
+            End::NoDesign => format!("epic without a design: needs a {TYPE_DESIGN} sub-issue"),
             End::Cycle(m) => format!(
                 "deadlock: {} wait on each other",
                 m.iter().map(IssueRef::short).collect::<Vec<_>>().join(", ")
@@ -425,6 +556,9 @@ fn classify(n: &Node, verdict: Option<&Verdict>) -> End {
     if let Some(why) = &n.unresolved {
         return End::Unresolvable(why.clone());
     }
+    if n.lacks_design {
+        return End::NoDesign;
+    }
     if n.state == IssueState::ClosedOther {
         return End::Dead;
     }
@@ -439,6 +573,9 @@ fn classify(n: &Node, verdict: Option<&Verdict>) -> End {
         .find(|l| n.has(l))
     {
         return End::Moving(l.to_string());
+    }
+    if let Some(p) = n.progress {
+        return End::Epic(p);
     }
     if n.has(READY) {
         return match verdict {
@@ -467,6 +604,8 @@ mod tests {
                 .map(|b| IssueRef::new("acme/app", *b))
                 .collect(),
             unresolved: None,
+            lacks_design: false,
+            progress: None,
         }
     }
 
@@ -624,5 +763,107 @@ mod tests {
         let s = analyze(&g, &plan);
         assert_eq!(s[0].end, End::Queued(Some("no free slot".into())));
         assert!(s[0].end.flows());
+    }
+
+    fn brief(number: u64, total: u64, closed: u64, parent: Option<u64>) -> IssueBrief {
+        IssueBrief {
+            r: IssueRef::new("acme/app", number),
+            title: format!("e{number}"),
+            state: IssueState::Open,
+            labels: vec![],
+            sub_issues: total,
+            sub_issues_closed: closed,
+            parent: parent.map(|p| IssueRef::new("acme/app", p)),
+            body: String::new(),
+            blockers: vec![],
+        }
+    }
+
+    fn sub(number: u64, epic: u64, label: &str, blockers: &[u64]) -> Issue {
+        Issue {
+            status: IssueStatus {
+                r: IssueRef::new("acme/app", number),
+                title: String::new(),
+                state: IssueState::Open,
+                labels: vec![label.into()],
+                created_at: jiff::Timestamp::now(),
+                closed_at: None,
+                merged_pr: None,
+            },
+            parent: Some(IssueRef::new("acme/app", epic)),
+            sub_issue_count: 0,
+            sub_issues_completed: 0,
+            native_blockers: blockers
+                .iter()
+                .map(|b| IssueRef::new("acme/app", *b))
+                .collect(),
+            body_blockers: vec![],
+            lacks_design: false,
+        }
+    }
+
+    #[test]
+    fn an_epic_moves_while_a_sub_issue_below_it_does() {
+        // Released, but its epic has no design to start from.
+        let mut held = sub(81, 8, READY, &[]);
+        held.lacks_design = true;
+        let snap = Snapshot {
+            issues: vec![
+                sub(11, 1, NEEDS_INPUT, &[]),
+                sub(21, 2, RUNNING, &[]),
+                sub(41, 4, STATUS_BLOCKED, &[]),
+                held,
+            ],
+            ..Snapshot::default()
+        };
+        let mut closed = brief(6, 1, 1, None);
+        closed.state = IssueState::ClosedCompleted;
+        let briefs = [
+            brief(1, 3, 1, None),
+            brief(2, 2, 0, Some(3)),
+            brief(3, 1, 0, None),
+            brief(4, 1, 0, None),
+            brief(5, 2, 2, None),
+            closed,
+            brief(7, 0, 0, None),
+            brief(8, 1, 0, None),
+        ];
+        let got: Vec<_> = epics(&snap, &briefs)
+            .iter()
+            .map(|e| (e.issue.number, e.progress.moving))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (1, false),
+                (2, true),
+                (3, true),
+                (4, false),
+                (5, true),
+                (8, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unlabeled_epic_as_blocker_is_stuck_only_when_nothing_in_it_moves() {
+        let mut snap = Snapshot {
+            issues: vec![sub(21, 2, RUNNING, &[]), sub(9, 8, READY, &[2])],
+            ..Snapshot::default()
+        };
+        let mut epic = sub(2, 0, "enhancement", &[]).status;
+        epic.title = "e2".into();
+        snap.others.insert(epic.r.key(), epic);
+        let policy = Policy::default();
+        let end = |snap: &Snapshot| {
+            let es = epics(snap, &[brief(2, 3, 1, None)]);
+            let s = analyze(&build(snap, &policy, &es), &Plan::default());
+            assert_eq!(s.len(), 1);
+            s[0].end.clone()
+        };
+        assert!(end(&snap).flows());
+        assert_eq!(end(&snap).describe(), "epic, 1/3 sub-issues done");
+        snap.issues[0].status.labels = vec![NEEDS_INPUT.into()];
+        assert!(!end(&snap).flows());
     }
 }

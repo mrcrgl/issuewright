@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::model::IssueRef;
 use crate::scheduler::{History, Plan};
+use crate::slot_health::UnhealthySlot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +97,11 @@ pub struct CiWatch {
     /// When issuewright first saw each issue at `dispatch:ci` with its PR at
     /// this head commit.
     pub seen: BTreeMap<String, CiSeen>,
-    /// Issues whose session moved its unanswered question to GitHub; the
+    /// The CI failure issuewright last resumed each issue's session for, so
+    /// it doesn't resume it for the same one again.
+    #[serde(default)]
+    pub handled: BTreeMap<String, CiHandled>,
+    /// Issues whose session handed them to you, with a question; the
     /// next claim resumes that conversation.
     #[serde(default)]
     pub asked: BTreeMap<String, Asked>,
@@ -172,6 +177,18 @@ pub struct CiSeen {
     pub at: Timestamp,
 }
 
+/// A CI failure a session was resumed for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiHandled {
+    pub head_sha: String,
+    /// The failed checks' IDs ([`crate::github::Checks::failed_ids`]).
+    pub failed_ids: BTreeSet<String>,
+    /// Since when the issue waits for CI again with this failure unchanged
+    /// and no check running.
+    #[serde(default)]
+    pub idle_since: Option<Timestamp>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Conversation {
     pub session_id: String,
@@ -191,6 +208,9 @@ pub struct Status {
     /// The `dispatch:*` issues and their blockers.
     #[serde(default)]
     pub graph: Vec<crate::graph::Node>,
+    /// The open epics with their progress.
+    #[serde(default)]
+    pub epics: Vec<crate::graph::EpicNode>,
     /// The last day's slot usage, oldest first.
     #[serde(default)]
     pub usage: Vec<Usage>,
@@ -345,6 +365,14 @@ impl State {
     }
     pub fn save_ci_watch(&self, w: &CiWatch) -> Result<()> {
         write_json(&self.dir.join("ci.json"), w)
+    }
+
+    /// The slots set aside because preparing them failed.
+    pub fn unhealthy_slots(&self) -> Result<Vec<UnhealthySlot>> {
+        read_json(&self.dir.join("unhealthy_slots.json"))
+    }
+    pub fn save_unhealthy_slots(&self, s: &[UnhealthySlot]) -> Result<()> {
+        write_json(&self.dir.join("unhealthy_slots.json"), &s)
     }
 
     pub fn status(&self) -> Result<Status> {

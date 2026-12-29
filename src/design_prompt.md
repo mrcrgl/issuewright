@@ -1,0 +1,11 @@
+
+This issue is the design of the epic above (`type:design`). Its pull request adds a design document and nothing else: no implementation. None of the epic's other sub-issues starts before the user has merged it, and merging it is how the user approves the design. Where this differs from the steps above, this applies:
+- Don't split this issue, and don't treat it as an epic. The design covers the whole epic: read the epic, its sub-issues (`gh api repos/<owner>/<repo>/issues/<epic> --jq .body`, `gh api repos/<owner>/<repo>/issues/<epic>/sub_issues --paginate`) and the code they will touch.
+- Write one Markdown file where the repository keeps its design documents, or else `docs/design/<epic number>-<short name>.md`. Keep it short enough to read in one sitting. It contains:
+  1. **Goal**: what the epic achieves, in a few sentences.
+  2. **Public API**: the rough anchor points, that is resources, their main fields and endpoints, with a proto (or equivalent) draft. No full detail. If the epic changes no public API, say so.
+  3. **Flows**: the main flows as Mermaid diagrams (```` ```mermaid ````), which GitHub renders.
+  4. **Dependencies on other services**: every capability the epic needs from another service or a core service (for example "needs IAM conditions"). For each: does it exist today? Check the code or the API, don't assume it, and say where you looked. If it doesn't exist, either name the epic or issue that has to deliver it first, or describe the different way the design takes on purpose, and why. Never build one service's special case into a shared service without saying so here.
+  5. **Decisions**: what the user approves by merging, each with the alternatives and why you chose this one.
+- A decision with several viable answers doesn't need a question first: recommend one under Decisions. The user decides on the pull request.
+- Hand the pull request over as usual (`Closes #{number}`, then `dispatch:ci`). In the comment on this issue, list the decisions and each missing capability that needs an issue of its own. issuewright doesn't review or merge this pull request: once CI is green it sets `dispatch:needs-input`, and the user merges it or asks for changes.

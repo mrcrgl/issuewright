@@ -14,13 +14,19 @@ use jiff::{SignedDuration, Timestamp};
 
 use crate::app::ReviewApp;
 use crate::config::{Config, MergeMethod, RepoConfig};
-use crate::github::{Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot};
+use crate::github::{
+    Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot, latest_marker_approves,
+    latest_verdict_approves,
+};
 use crate::health::{self, Alarms, Backoff, Event};
 use crate::model::*;
 use crate::scheduler::{Capacity, Entry, History, Plan, Policy, Verdict, schedule};
 use crate::session;
+use crate::slot_health::{self, NoFreeSlot};
 use crate::slots::{self, Slot};
-use crate::state::{Asked, CiSeen, Conversation, Kind, Mode, ReviewedPr, SlotLock, State, Status};
+use crate::state::{
+    Asked, CiHandled, CiSeen, Conversation, Kind, Mode, ReviewedPr, SlotLock, State, Status,
+};
 use crate::time;
 use crate::tmux;
 
@@ -42,13 +48,18 @@ pub struct Daemon {
     exe: PathBuf,
     log_path: PathBuf,
     stop: Arc<AtomicBool>,
-    /// The GitHub App reviewer sessions act as; reviews are off without it.
+    /// The GitHub App reviewer sessions act as. Without it, reviews are off
+    /// except in repositories with `review_without_app`.
     app: Option<ReviewApp>,
-    /// `auto_merge` repositories the app is installed on (lowercase), as of
-    /// the start. Only these get reviews.
+    /// `auto_merge` repositories the app is installed on, or that review
+    /// without it (lowercase), as of the start. Only these get reviews.
     review_repos: BTreeSet<String>,
     /// Epics seen closed, so later polls don't look them up again.
     closed_epics: BTreeSet<(String, u64)>,
+    /// The open issues with sub-issues, and when issuewright last searched the
+    /// repositories for them (see [`EPIC_SEARCH`]).
+    epics: BTreeMap<(String, u64), IssueBrief>,
+    epics_searched: Option<Instant>,
     /// The agent that signs the sessions' commits (`session.signing_key`).
     signing: Option<crate::signing::Agent>,
     /// Why epics whose sub-issues are all closed weren't checked this poll,
@@ -88,6 +99,10 @@ fn which(bin: &str) -> Result<PathBuf> {
     }
     bail!("{bin} not found on PATH")
 }
+
+/// How often issuewright reads all open issues to find epics none of whose
+/// sub-issues carries a `dispatch:*` label. The others show up in every poll.
+const EPIC_SEARCH: Duration = Duration::from_secs(600);
 
 /// The priority that goes first: P0.
 const URGENT: u8 = 0;
@@ -134,6 +149,8 @@ impl Daemon {
             app,
             review_repos: BTreeSet::new(),
             closed_epics: BTreeSet::new(),
+            epics: BTreeMap::new(),
+            epics_searched: None,
             signing,
             epic_notes: Vec::new(),
             config_text,
@@ -171,6 +188,9 @@ impl Daemon {
                 self.backoff.borrow_mut().ok(&r.key());
                 Some(v)
             }
+            // The issue isn't at fault and waits for a slot; why a slot was
+            // set aside is logged already.
+            Err(e) if e.is::<NoFreeSlot>() => None,
             Err(e) => {
                 self.error(&format!("{r}: {what} failed: {e:#}"));
                 self.backoff.borrow_mut().fail(&r.key(), Timestamp::now());
@@ -235,6 +255,14 @@ impl Daemon {
         self.cfg.repos.iter().map(|r| r.name.clone()).collect()
     }
 
+    fn snapshot(&self) -> Result<Snapshot> {
+        let mut snap = fetch_snapshot(&self.gh, &self.repos())?;
+        if self.cfg.require_design {
+            crate::design::require(&mut snap);
+        }
+        Ok(snap)
+    }
+
     fn policy(&self) -> Policy {
         Policy {
             blocker_done: self.cfg.blocker_done,
@@ -276,19 +304,21 @@ impl Daemon {
         }
     }
 
-    fn capacity(&self, locks: &[SlotLock]) -> Capacity {
+    fn capacity(&self, locks: &[SlotLock]) -> Result<Capacity> {
+        let unhealthy = self.state.unhealthy_slots()?;
         let mut free = BTreeMap::new();
         for r in &self.cfg.repos {
             let used = locks
                 .iter()
                 .filter(|l| l.repo.eq_ignore_ascii_case(&r.name))
-                .count();
+                .count()
+                + slot_health::set_aside(r, locks, &unhealthy).len();
             free.insert(r.name.to_lowercase(), r.slots.saturating_sub(used));
         }
-        Capacity {
+        Ok(Capacity {
             running: locks.len(),
             free_slots: free,
-        }
+        })
     }
 
     pub fn run(&mut self) -> Result<()> {
@@ -298,12 +328,12 @@ impl Daemon {
             Some(self.state.instance_lock()?)
         };
         if self.opts.dry_run {
-            let snap = fetch_snapshot(&self.gh, &self.repos())?;
+            let snap = self.snapshot()?;
             let locks = self.state.locks()?;
             let plan = schedule(
                 &snap,
                 &self.policy(),
-                &self.capacity(&locks),
+                &self.capacity(&locks)?,
                 &self.state.history()?,
             );
             print_plan(&plan, &locks);
@@ -331,6 +361,9 @@ impl Daemon {
             let t0 = Instant::now();
             self.reload_config();
             self.check_resources();
+            if let Err(e) = self.check_unhealthy_slots() {
+                self.error(&format!("checking the unhealthy slots failed: {e:#}"));
+            }
             match self.cycle() {
                 Ok(claimed) => started_here.extend(claimed),
                 Err(e) => {
@@ -365,7 +398,7 @@ impl Daemon {
                     break;
                 }
             }
-            let snap = fetch_snapshot(&self.gh, &self.repos())?;
+            let snap = self.snapshot()?;
             self.handle_ended(&snap)?;
         }
         if self.stop.load(Ordering::SeqCst) {
@@ -484,7 +517,7 @@ impl Daemon {
     /// At start: drop locks whose session is gone, and hand orphaned
     /// `dispatch:running` issues back to you.
     fn reconcile(&self) -> Result<()> {
-        let snap = fetch_snapshot(&self.gh, &self.repos())?;
+        let snap = self.snapshot()?;
         self.handle_ended(&snap)?;
         let locks = self.state.locks()?;
         for i in &snap.issues {
@@ -536,6 +569,19 @@ impl Daemon {
                     ),
                 )?;
             } else {
+                // Read anew: the session sets the label right before it exits.
+                if lock.kind == Kind::Implement {
+                    match self.gh.state_and_labels(&lock.issue) {
+                        Ok(Some((true, labels))) if has_label(&labels, NEEDS_INPUT) => {
+                            self.remember_question(&lock)?;
+                        }
+                        Ok(_) => {}
+                        Err(e) => self.error(&format!(
+                            "{}: reading its labels failed, so an answer starts a fresh session: {e:#}",
+                            lock.name
+                        )),
+                    }
+                }
                 self.log(&format!(
                     "{}: session ended, slot {} of {} is free",
                     lock.name, lock.slot, lock.repo
@@ -635,7 +681,7 @@ impl Daemon {
     fn cycle(&mut self) -> Result<Vec<SlotLock>> {
         // First, so that a slow or failing poll doesn't let a token expire.
         self.refresh_tokens();
-        let mut snap = fetch_snapshot(&self.gh, &self.repos())?;
+        let mut snap = self.snapshot()?;
         self.move_review_labels_to_issues(&snap)?;
         if self.opts.mode == Mode::Interactive {
             self.close_done(&snap)?;
@@ -659,10 +705,17 @@ impl Daemon {
         let plan = if self.stop.load(Ordering::SeqCst) {
             Plan::default()
         } else {
-            schedule(&snap, &self.policy(), &self.capacity(&locks), &hist)
+            schedule(&snap, &self.policy(), &self.capacity(&locks)?, &hist)
         };
         self.comment_unresolvable(&plan)?;
         self.comment_epics_without_sub_issues(&snap)?;
+        self.comment_epics_without_design(&snap);
+        // For the screen and the label only, so a failure keeps the last
+        // state and doesn't fail the poll.
+        if let Err(e) = self.update_epics(&snap) {
+            self.error(&format!("reading the epics failed: {e:#}"));
+        }
+        self.label_epics();
 
         let mut plan_out = plan.clone();
         plan_out.notes.extend(self.epic_notes.iter().cloned());
@@ -685,13 +738,15 @@ impl Daemon {
             .filter(|l| session_done(l, &snap))
             .map(|l| l.issue.clone())
             .collect();
+        let epics = crate::graph::epics(&snap, self.epics.values());
         let mut status = Status {
             last_poll: Some(Timestamp::now()),
             last_error: None,
             mode: Some(self.opts.mode),
             plan: plan_out,
             done_waiting_to_close: done_waiting,
-            graph: crate::graph::build(&snap, &self.policy()),
+            graph: crate::graph::build(&snap, &self.policy(), &epics),
+            epics,
             usage: self.state.status().map(|s| s.usage).unwrap_or_default(),
             alarms: self.alarms.active(),
             hold: self.hold.clone(),
@@ -728,7 +783,7 @@ impl Daemon {
             },
             ..self.policy()
         };
-        let plan = schedule(snap, &policy, &self.capacity(&self.state.locks()?), hist);
+        let plan = schedule(snap, &policy, &self.capacity(&self.state.locks()?)?, hist);
         let mut claimed = Vec::new();
         for entry in plan.claims() {
             let res = self.claim(entry, snap, hist);
@@ -745,6 +800,60 @@ impl Daemon {
             }
         }
         Ok(claimed)
+    }
+
+    /// Reads the open epics afresh: those known, those in the snapshot, and
+    /// every [`EPIC_SEARCH`] the ones a search of all open issues finds.
+    fn update_epics(&mut self, snap: &Snapshot) -> Result<()> {
+        let mut refs: BTreeMap<(String, u64), IssueRef> = self
+            .epics
+            .values()
+            .map(|b| &b.r)
+            .chain(snap.epics.values().map(|e| &e.status.r))
+            .chain(
+                snap.issues
+                    .iter()
+                    .filter(|i| i.sub_issue_count > 0)
+                    .map(Issue::r),
+            )
+            .map(|r| (r.key(), r.clone()))
+            .collect();
+        let search = self
+            .epics_searched
+            .is_none_or(|t| t.elapsed() >= EPIC_SEARCH);
+        if search {
+            let found = self.gh.open_epics(&self.repos())?;
+            refs.extend(found.into_iter().map(|r| (r.key(), r)));
+        }
+        let refs: Vec<IssueRef> = refs.into_values().collect();
+        let mut briefs = self.gh.issue_briefs(&refs)?;
+        briefs.retain(|_, b| b.state == IssueState::Open && b.sub_issues > 0);
+        self.epics = briefs;
+        if search {
+            self.epics_searched = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    /// Labels the open epics of the configured repositories `epic`.
+    fn label_epics(&mut self) {
+        let missing: Vec<IssueRef> = self
+            .epics
+            .values()
+            .filter(|b| !b.has_label(EPIC) && self.cfg.repo(&b.r.repo).is_some())
+            .map(|b| b.r.clone())
+            .collect();
+        for r in missing {
+            match self.gh.edit_labels(&r, &[EPIC], &[]) {
+                Ok(()) => {
+                    self.log(&format!("{r}: has sub-issues, labeled {EPIC}"));
+                    if let Some(b) = self.epics.get_mut(&r.key()) {
+                        b.labels.push(EPIC.to_string());
+                    }
+                }
+                Err(e) => self.error(&format!("{r}: labeling it {EPIC} failed: {e:#}")),
+            }
+        }
     }
 
     /// A released `type:epic` issue without sub-issues is skipped; say once
@@ -766,6 +875,29 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    /// Says once on an epic without a design issue why its sub-issues wait.
+    /// The epic may be in a repository issuewright can't write to; that
+    /// doesn't stop the poll.
+    fn comment_epics_without_design(&self, snap: &Snapshot) {
+        for epic in crate::design::missing(snap) {
+            let res = self.comment_once(
+                &epic,
+                &format!("epic-without-design:{epic}"),
+                &format!(
+                    "This epic has no design yet, so its sub-issues wait. Create an issue for the design, label it \
+                     `{TYPE_DESIGN}`, link it as a sub-issue of this epic and release it with `{READY}`: a session \
+                     writes the design document and opens a PR. The other sub-issues start once you merged that PR.\n\n\
+                     If an approved design exists already, link its closed issue with the label `{TYPE_DESIGN}` instead."
+                ),
+            );
+            if let Err(e) = res {
+                self.error(&format!(
+                    "{epic}: commenting on its missing design failed: {e:#}"
+                ));
+            }
+        }
     }
 
     fn comment_unresolvable(&self, plan: &Plan) -> Result<()> {
@@ -819,16 +951,32 @@ impl Daemon {
     }
 
     /// The token a session of `kind` in `repo` gets: a reviewer acts as the
-    /// review app, so that its approval counts.
+    /// review app, so that its approval counts, unless the repository reviews
+    /// without it.
     fn token_for(&self, kind: Kind, repo: &RepoConfig) -> Result<String> {
         match kind {
-            Kind::Review => self
+            Kind::Review if !repo.review_without_app => self
                 .app
                 .as_ref()
                 .context("reviews need review_app")?
                 .token(&repo.name),
-            Kind::Implement | Kind::EpicCheck => self.session_token(),
+            Kind::Review | Kind::Implement | Kind::EpicCheck => self.session_token(),
         }
+    }
+
+    /// The login the reviews of `repo`'s reviewer sessions carry.
+    fn reviewer_login(&self, repo: &RepoConfig) -> Result<String> {
+        if repo.review_without_app {
+            return Gh::with_token(self.session_token()?)
+                .login()
+                .context("looking up the sessions' GitHub account");
+        }
+        // The app may be gone from the config since the review started; no
+        // login has spaces, so then no review counts.
+        Ok(self
+            .app
+            .as_ref()
+            .map_or_else(|| "the review app".into(), ReviewApp::bot_login))
     }
 
     /// The token the sessions get: `session.gh_token_command`, or issuewright's own.
@@ -849,16 +997,91 @@ impl Daemon {
         Ok(t)
     }
 
-    /// The lowest free slot of `repo`.
-    fn free_slot(&self, repo: &RepoConfig) -> Result<usize> {
+    /// A free slot of `repo` on a clean `branch`: `preferred` if it is free
+    /// and healthy, else the lowest one that is. A slot that can't be
+    /// prepared is set aside and the next one tried; without one left, the
+    /// error is [`NoFreeSlot`]. A failure that isn't the slot's, such as a
+    /// branch git refuses, would hit every slot, so it is returned instead.
+    fn acquire_slot(
+        &self,
+        repo: &RepoConfig,
+        preferred: Option<usize>,
+        branch: &str,
+        avoid_merged: bool,
+    ) -> Result<(usize, Slot, slots::Reset)> {
+        loop {
+            let index = slot_health::choose(
+                repo,
+                &self.state.locks()?,
+                &self.state.unhealthy_slots()?,
+                preferred,
+            )?;
+            let e = match self.prepare_slot(repo, index, branch, avoid_merged) {
+                Ok((slot, reset)) => return Ok((index, slot, reset)),
+                Err(e) => e,
+            };
+            if self.check_slot(repo, index).is_ok() {
+                return Err(e);
+            }
+            self.set_aside(repo, index, &e)?;
+        }
+    }
+
+    /// Prepares the slot without a branch to work on, to see whether it works.
+    fn check_slot(&self, repo: &RepoConfig, index: usize) -> Result<()> {
+        slots::check(&self.open_slot(repo, index)?, self.gh.token())
+    }
+
+    /// Marks a slot unhealthy, or still so, and logs why.
+    fn set_aside(&self, repo: &RepoConfig, index: usize, e: &anyhow::Error) -> Result<()> {
+        let mut all = self.state.unhealthy_slots()?;
+        slot_health::record_failure(
+            &mut all,
+            &repo.name,
+            index,
+            &format!("{e:#}"),
+            Timestamp::now(),
+        );
+        self.state.save_unhealthy_slots(&all)?;
+        if let Some(u) = slot_health::find(&all, &repo.name, index) {
+            self.error(&unhealthy_line(repo, u));
+        }
+        Ok(())
+    }
+
+    /// Checks the free unhealthy slots that are due, and uses those that work
+    /// again. The others count toward the alarms at every poll, but are logged
+    /// only when a check fails.
+    fn check_unhealthy_slots(&self) -> Result<()> {
+        let mut all = self.state.unhealthy_slots()?;
+        let configured = all.len();
+        all.retain(|u| self.cfg.repo(&u.repo).is_some_and(|r| u.slot <= r.slots));
+        if all.len() != configured {
+            self.state.save_unhealthy_slots(&all)?;
+        }
         let locks = self.state.locks()?;
-        (1..=repo.slots)
-            .find(|i| {
-                !locks
-                    .iter()
-                    .any(|l| l.repo.eq_ignore_ascii_case(&repo.name) && l.slot == *i)
-            })
-            .context("no free slot")
+        for repo in &self.cfg.repos {
+            for u in slot_health::set_aside(repo, &locks, &all) {
+                if u.next_check() > Timestamp::now() {
+                    self.errors.borrow_mut().push(unhealthy_line(repo, u));
+                    continue;
+                }
+                match self.check_slot(repo, u.slot) {
+                    Ok(()) => {
+                        let mut left = self.state.unhealthy_slots()?;
+                        slot_health::recover(&mut left, &repo.name, u.slot);
+                        self.state.save_unhealthy_slots(&left)?;
+                        self.log(&format!(
+                            "{} slot {}: works again, back in use",
+                            repo.short(),
+                            u.slot
+                        ));
+                    }
+                    Err(e) => self.set_aside(repo, u.slot, &e)?,
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether another session fits, overall and in `repo`.
@@ -867,7 +1090,7 @@ impl Daemon {
             return Ok(false);
         }
         let locks = self.state.locks()?;
-        let cap = self.capacity(&locks);
+        let cap = self.capacity(&locks)?;
         Ok(cap.running < self.cfg.max_sessions
             && cap
                 .free_slots
@@ -877,10 +1100,6 @@ impl Daemon {
                 > 0)
     }
 
-    /// Creates the slot if needed and puts it on a clean `branch`. With
-    /// `avoid_merged`, a branch whose remote tip was already merged as a PR is
-    /// not continued; the work starts afresh from the default branch on
-    /// `<branch>-2`.
     /// The public key `repo`'s sessions sign with, if they sign.
     fn signing_key(&self, repo: &RepoConfig) -> Option<&str> {
         self.signing
@@ -889,15 +1108,10 @@ impl Daemon {
             .map(|a| a.public_key.as_str())
     }
 
-    fn prepare_slot(
-        &self,
-        repo: &RepoConfig,
-        index: usize,
-        branch: &str,
-        avoid_merged: bool,
-    ) -> Result<(Slot, slots::Reset)> {
+    /// Creates the slot if needed, and clears what would fail its next git
+    /// command.
+    fn open_slot(&self, repo: &RepoConfig, index: usize) -> Result<Slot> {
         let slot = Slot::new(&self.cfg, repo, index);
-        let token = self.gh.token();
         if let Some(bytes) = slots::enforce_disk_cap(&slot, repo)? {
             self.log(&format!(
                 "{} slot {index}: removed target/ ({} GB)",
@@ -914,7 +1128,31 @@ impl Daemon {
                 names.join(", ")
             ));
         }
-        slots::ensure(&slot, repo, token, self.signing_key(repo))?;
+        slots::ensure(&slot, repo, self.gh.token(), self.signing_key(repo))?;
+        let ended = slots::end_unfinished(&slot.dir, self.gh.token())?;
+        if !ended.is_empty() {
+            self.log(&format!(
+                "{} slot {index}: ended git operations left unfinished: {}",
+                repo.short(),
+                ended.join(", ")
+            ));
+        }
+        Ok(slot)
+    }
+
+    /// Creates the slot if needed and puts it on a clean `branch`. With
+    /// `avoid_merged`, a branch whose remote tip was already merged as a PR is
+    /// not continued; the work starts afresh from the default branch on
+    /// `<branch>-2`.
+    fn prepare_slot(
+        &self,
+        repo: &RepoConfig,
+        index: usize,
+        branch: &str,
+        avoid_merged: bool,
+    ) -> Result<(Slot, slots::Reset)> {
+        let slot = self.open_slot(repo, index)?;
+        let token = self.gh.token();
         let branch = if avoid_merged {
             let b = slots::unmerged_branch(branch, |b| {
                 Ok((
@@ -940,6 +1178,12 @@ impl Daemon {
             bail!("`{branch}` is in use by {} in slot {}", l.name, l.slot);
         }
         let reset = slots::reset(&slot, &branch, token)?;
+        for ended in &reset.ended_elsewhere {
+            self.log(&format!(
+                "{} {ended} left unfinished; ended to free `{branch}`",
+                repo.short()
+            ));
+        }
         Ok((slot, reset))
     }
 
@@ -993,14 +1237,14 @@ impl Daemon {
             gh_config: Some(slot.gh_config.clone()),
         })?;
         env.insert(crate::tools::KEY_ENV.into(), key);
-        let system = (kind == Kind::Implement).then(|| crate::tools::system_prompt(&issuewright));
+        let system = system_prompt(kind, &issuewright);
         let argv = session::interactive_argv(
             &self.claude,
             &env,
             session::model_effort(repo, kind),
             (name, &l.start),
             &settings_path,
-            (prompt, system.as_deref()),
+            (prompt, Some(&system)),
             session::permission_mode(&self.cfg, repo),
         );
         tmux::new_window(&self.cfg.tmux_session, name, &slot.dir, &argv)
@@ -1022,18 +1266,12 @@ impl Daemon {
         let key = History::key(issue.r());
         let mut watch = self.state.ci_watch()?;
         let asked = watch.asked.remove(&key);
-        if asked.is_some() {
-            self.state.save_ci_watch(&watch)?;
-        }
+        let was_asked = asked.is_some();
         let earlier = asked
             .filter(|a| {
                 Timestamp::now() - a.at < SignedDuration::from_hours(24 * ASKED_RESUME_DAYS)
             })
             .and_then(|a| Some((a.branch, watch.sessions.get(&key)?.clone())));
-        let index = match &earlier {
-            Some((_, conv)) if self.slot_free(&repo, conv.slot)? => conv.slot,
-            _ => self.free_slot(&repo)?,
-        };
         let branch = match &earlier {
             Some((b, _)) => b.clone(),
             None => slots::branch_name(
@@ -1043,7 +1281,12 @@ impl Daemon {
                 &issue.status.labels,
             ),
         };
-        let (slot, reset) = self.prepare_slot(&repo, index, &branch, true)?;
+        let old_slot = earlier.as_ref().map(|(_, conv)| conv.slot);
+        let (index, slot, reset) = self.acquire_slot(&repo, old_slot, &branch, true)?;
+        // Only now: without a slot, the next claim resumes it.
+        if was_asked {
+            self.state.save_ci_watch(&watch)?;
+        }
         let resumed = match &earlier {
             Some((_, conv)) if slot.dir != conv.dir => {
                 session::move_transcript(&conv.session_id, &conv.dir, &slot.dir)?
@@ -1066,7 +1309,7 @@ impl Daemon {
                 moved_from: moved_from.as_deref(),
             }),
             None => session::render_prompt(
-                &session::load_template(&self.cfg, Kind::Implement)?,
+                &session::implement_template(&self.cfg, &issue.status)?,
                 &session::PromptVars {
                     repo: &issue.r().repo,
                     number: issue.r().number,
@@ -1156,15 +1399,6 @@ impl Daemon {
         Ok(lock)
     }
 
-    fn slot_free(&self, repo: &RepoConfig, index: usize) -> Result<bool> {
-        Ok(index <= repo.slots
-            && !self
-                .state
-                .locks()?
-                .iter()
-                .any(|l| l.repo.eq_ignore_ascii_case(&repo.name) && l.slot == index))
-    }
-
     /// Interactive mode: tells each session whose question has waited
     /// `question_timeout_secs` for an answer to move it to GitHub and stop,
     /// which frees its slot. issuewright remembers the conversation; the issue's
@@ -1210,15 +1444,7 @@ impl Daemon {
             w.nudged_at = Some(now);
             self.state.set_waiting(&lock.repo, lock.slot, &w)?;
             if lock.kind == Kind::Implement {
-                let mut cw = self.state.ci_watch()?;
-                cw.asked.insert(
-                    History::key(&lock.issue),
-                    Asked {
-                        at: now,
-                        branch: lock.branch.clone(),
-                    },
-                );
-                self.state.save_ci_watch(&cw)?;
+                self.remember_question(&lock)?;
             }
             self.log(&format!(
                 "{}: no answer for {} min, told it to move its question to GitHub",
@@ -1227,6 +1453,20 @@ impl Daemon {
             ));
         }
         Ok(())
+    }
+
+    /// Remembers that the session of `lock` handed its issue to you, so the
+    /// issue's next claim resumes that conversation.
+    fn remember_question(&self, lock: &SlotLock) -> Result<()> {
+        let mut cw = self.state.ci_watch()?;
+        cw.asked.insert(
+            History::key(&lock.issue),
+            Asked {
+                at: Timestamp::now(),
+                branch: lock.branch.clone(),
+            },
+        );
+        self.state.save_ci_watch(&cw)
     }
 
     /// When the session of `lock` last got input, from its transcript.
@@ -1282,19 +1522,52 @@ impl Daemon {
     /// warns about those that won't merge automatically, or would merge
     /// without waiting for anything.
     fn check_auto_merge(&mut self) {
-        let repos: Vec<String> = self
+        let repos: Vec<RepoConfig> = self
             .cfg
             .repos
             .iter()
             .filter(|r| r.auto_merge)
-            .map(|r| r.name.clone())
+            .cloned()
             .collect();
-        for name in repos {
+        for repo in repos {
+            let name = repo.name.clone();
             let warn =
                 |msg: String| self.log(&format!("warning: {name} has auto_merge, but {msg}"));
             let reviews = match &self.app {
+                _ if repo.review_without_app => {
+                    for (key, t) in [
+                        (
+                            "review_prompt_template",
+                            session::load_template(&self.cfg, Kind::Review),
+                        ),
+                        (
+                            "pr_review_prompt_template",
+                            session::load_pr_review_template(&self.cfg),
+                        ),
+                    ] {
+                        if t.is_ok_and(|t| !session::works_without_app(&t)) {
+                            warn(format!(
+                                "{key} doesn't use {{approve}} and {{request_changes}}, so with review_without_app its \
+                                 reviewers don't learn how to give a verdict"
+                            ));
+                        }
+                    }
+                    match self.reviewer_login(&repo) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            warn(format!(
+                                "review_without_app can't tell whose reviews count, so reviews are disabled there: {e:#}"
+                            ));
+                            false
+                        }
+                    }
+                }
                 None => {
-                    warn("no [review_app] is configured, so reviews are disabled and nothing merges automatically".into());
+                    warn(
+                        "no [review_app] is configured, so reviews are disabled and nothing merges automatically \
+                         (review_without_app = true reviews without one)"
+                            .into(),
+                    );
                     false
                 }
                 Some(app) => match app.installation(&name) {
@@ -1316,15 +1589,14 @@ impl Daemon {
             };
             match self.gh.merge_gates(&name) {
                 Ok(g) => {
-                    let method = self
-                        .cfg
-                        .repo(&name)
-                        .map(|r| r.merge_method)
-                        .unwrap_or_default();
-                    for msg in gate_warnings(&g, method) {
+                    for msg in gate_warnings(&g, repo.merge_method) {
                         warn(msg);
                     }
-                    if let Some(app) = &self.app
+                    if repo.review_without_app {
+                        if let Some(msg) = no_app_approval_warning(&g) {
+                            warn(msg);
+                        }
+                    } else if let Some(app) = &self.app
                         && let Some(msg) = app_approval_warning(&g, &app.slug, &app.contents)
                     {
                         warn(msg);
@@ -1451,9 +1723,8 @@ impl Daemon {
     }
 
     fn claim_epic_check(&self, epic: &IssueBrief, repo: &RepoConfig) -> Result<()> {
-        let index = self.free_slot(repo)?;
-        let (slot, reset) =
-            self.prepare_slot(repo, index, &format!("check/{}", epic.r.number), false)?;
+        let (index, slot, reset) =
+            self.acquire_slot(repo, None, &format!("check/{}", epic.r.number), false)?;
         let name = format!("{}-epic", epic.r.short());
         let template = session::load_template(&self.cfg, Kind::EpicCheck)?;
         let prompt = session::render_epic_check_prompt(
@@ -1552,6 +1823,15 @@ impl Daemon {
             {
                 continue;
             }
+            // You approve a design by merging it; no reviewer does.
+            if issue.status.has_label(TYPE_DESIGN) {
+                self.hand_back(
+                    issue.r(),
+                    REVIEW,
+                    &design_ready("issuewright doesn't review or merge a design."),
+                )?;
+                continue;
+            }
             let pr = match self.gh.open_pr(issue.r()) {
                 Ok(Some(pr)) if !pr.draft => pr,
                 Ok(Some(pr)) => {
@@ -1597,6 +1877,19 @@ impl Daemon {
                     continue;
                 }
             };
+            match self.review_gate(&pr.r) {
+                Ok(ReviewGate::Start) => {}
+                Ok(ReviewGate::Wait) => continue,
+                Ok(ReviewGate::Rebase) => {
+                    let res = self.rebase_before_review(issue, &repo, &pr, &pr.head_sha, REVIEW);
+                    self.attempted(issue.r(), res, "resuming the session to rebase");
+                    continue;
+                }
+                Err(e) => {
+                    self.attempted::<()>(issue.r(), Err(e), "checking for conflicts");
+                    continue;
+                }
+            }
             let template = session::load_template(&self.cfg, Kind::Review)?;
             let started = self.claim_review(&issue.status, &repo, &pr, |branch, review| {
                 session::render_review_prompt(
@@ -1608,6 +1901,7 @@ impl Daemon {
                         branch,
                         review,
                         epic: session::epic_text(snap, issue.parent.as_ref()),
+                        without_app: repo.review_without_app,
                     },
                 )
             });
@@ -1666,6 +1960,29 @@ impl Daemon {
                 )?;
                 continue;
             }
+            match self.review_gate(r) {
+                Ok(ReviewGate::Start) => {}
+                Ok(ReviewGate::Wait) => continue,
+                Ok(ReviewGate::Rebase) => {
+                    // It closes no issue, so no session is known to have
+                    // written it.
+                    let res = self.hand_back(
+                        r,
+                        REVIEW,
+                        &format!(
+                            "This PR at `{}` conflicts with the default branch, so it can't merge, and issuewright \
+                             didn't start a review. Rebase it, then replace `{NEEDS_INPUT}` with `{REVIEW}`.",
+                            p.pr.head_sha
+                        ),
+                    );
+                    self.attempted(r, res, "handing the PR back to rebase");
+                    continue;
+                }
+                Err(e) => {
+                    self.attempted::<()>(r, Err(e), "checking for conflicts");
+                    continue;
+                }
+            }
             let template = session::load_pr_review_template(&self.cfg)?;
             let started = self.claim_review(&p.status, &repo, &p.pr, |branch, review| {
                 session::render_pr_review_prompt(
@@ -1675,12 +1992,19 @@ impl Daemon {
                         title: &p.status.title,
                         branch,
                         review,
+                        without_app: repo.review_without_app,
                     },
                 )
             });
             self.attempted(r, started, "starting the review");
         }
         Ok(())
+    }
+
+    /// Whether `pr` can be reviewed now, asked right before the review: the
+    /// default branch may have moved since CI turned green.
+    fn review_gate(&self, pr: &IssueRef) -> Result<ReviewGate> {
+        Ok(review_gate(&self.gh.mergeable(pr)?.0))
     }
 
     /// Starts a reviewer session on `pr`. `subject` holds the labels: the
@@ -1693,9 +2017,8 @@ impl Daemon {
         pr: &PullRequest,
         prompt: impl FnOnce(&str, &ReviewedPr) -> String,
     ) -> Result<()> {
-        let app_token = self.token_for(Kind::Review, repo)?;
-        let index = self.free_slot(repo)?;
-        let (slot, reset) = self.prepare_slot(repo, index, &pr.head_ref, false)?;
+        let token = self.token_for(Kind::Review, repo)?;
+        let (index, slot, reset) = self.acquire_slot(repo, None, &pr.head_ref, false)?;
         let name = format!("{}-review", subject.r.short());
         let review = ReviewedPr {
             pr: pr.r.clone(),
@@ -1716,7 +2039,7 @@ impl Daemon {
                 kind: Kind::Review,
                 name: &name,
                 prompt: &prompt,
-                gh_token: &app_token,
+                gh_token: &token,
                 branch: &reset.branch,
                 start: session::Start::New(&session_id),
             },
@@ -1806,8 +2129,10 @@ impl Daemon {
 
     /// Watches the checks of the PRs of `dispatch:ci` issues, which no
     /// session holds a slot for. Green: `dispatch:review`, so the review
-    /// starts. Red: resumes the conversation that pushed, with the failed
-    /// checks. Still running: waits for the next poll.
+    /// starts, unless the PR conflicts with the default branch: then it
+    /// resumes the conversation that pushed to rebase first. Red: resumes
+    /// that conversation with the failed checks. Still running: waits for
+    /// the next poll.
     fn check_ci(&self, snap: &Snapshot) -> Result<()> {
         let waiting: Vec<&Issue> = snap
             .issues
@@ -1817,6 +2142,15 @@ impl Daemon {
         let mut w = self.state.ci_watch()?;
         let keys: BTreeSet<String> = waiting.iter().map(|i| History::key(i.r())).collect();
         w.seen.retain(|k, _| keys.contains(k));
+        // Kept while the resumed session runs. An issue that went to you
+        // starts over: setting it to `dispatch:ci` again resumes once more.
+        let open: BTreeSet<String> = snap
+            .issues
+            .iter()
+            .filter(|i| i.status.state == IssueState::Open && !i.status.has_label(NEEDS_INPUT))
+            .map(|i| History::key(i.r()))
+            .collect();
+        w.handled.retain(|k, _| open.contains(k));
         self.state.save_ci_watch(&w)?;
         for issue in waiting {
             if self
@@ -1864,27 +2198,32 @@ impl Daemon {
             }
         };
         let verdict = ci_verdict(checks.state.as_deref(), Timestamp::now() - seen.at);
+        let mut red = RedStep::Resume;
+        if let Some(h) = w.handled.get_mut(&key) {
+            let before = h.idle_since;
+            red = red_step(h, &checks, Timestamp::now());
+            if h.idle_since != before {
+                self.state.save_ci_watch(&w)?;
+            }
+        }
         if verdict == CiVerdict::Pending || !self.still_waits_for_ci(r) {
             return Ok(());
         }
-        // GitHub runs no workflow on a PR that conflicts with its base, so
-        // "no checks" there means "no CI yet", not "a repository without CI".
-        let mut conflicts = false;
-        if verdict == CiVerdict::Green && checks.state.is_none() {
-            match self.gh.mergeable(&pr.r)?.0.as_str() {
-                "CONFLICTING" => conflicts = true,
-                // GitHub hasn't computed it yet; ask again next poll.
-                "UNKNOWN" => return Ok(()),
-                _ => {}
-            }
+        let next = after_ci(&verdict, || Ok(self.gh.mergeable(&pr.r)?.0))?;
+        if next == AfterCi::Wait {
+            return Ok(());
         }
-        if verdict == CiVerdict::Green && !conflicts {
-            self.gh.edit_labels(r, &[REVIEW], &[CI])?;
+        if next == AfterCi::Review {
             let what = if checks.state.is_some() {
                 "CI is green"
             } else {
                 "No checks reported"
             };
+            if issue.status.has_label(TYPE_DESIGN) {
+                let what = format!("{what} on {} at `{}`.", pr.r, checks.head_sha);
+                return self.hand_back(r, CI, &design_ready(&what));
+            }
+            self.gh.edit_labels(r, &[REVIEW], &[CI])?;
             self.gh.comment(
                 r,
                 &format!(
@@ -1900,27 +2239,30 @@ impl Daemon {
             .repo(&r.repo)
             .context("repo not configured")?
             .clone();
-        if conflicts {
-            let wake = Wake::Conflicts {
-                head_sha: &checks.head_sha,
-                approved: false,
-            };
-            return match w.sessions.get(&key).cloned() {
-                Some(conv) if self.has_capacity(&repo)? => {
-                    self.resume(issue, &repo, &pr, &conv, &wake)
-                }
-                Some(_) => Ok(()),
-                None => self.hand_back(
+        if next == AfterCi::Rebase {
+            return self.rebase_before_review(issue, &repo, &pr, &checks.head_sha, CI);
+        }
+        match red {
+            RedStep::Resume => {}
+            RedStep::Wait => return Ok(()),
+            RedStep::Stalled => {
+                self.hand_back(
                     r,
                     CI,
                     &format!(
-                        "{}\n\nissuewright has no session of this issue to resume (it started before issuewright \
-                         recorded them). {}",
-                        wake.what(&pr.r),
-                        wake.by_hand()
+                        "CI is still red on {} at `{}`:\n\n{}\n\nissuewright already resumed the session for this \
+                         failure. It handed the PR back without a new commit, and for {} minutes no check has run \
+                         again. Re-run the failed checks or fix them, then set `{CI}`, or set `{READY}` for a new \
+                         session on the branch.",
+                        pr.r,
+                        checks.head_sha,
+                        failed_list(&checks),
+                        CI_STALL_SECS / 60
                     ),
-                ),
-            };
+                )?;
+                w.handled.remove(&key);
+                return self.state.save_ci_watch(&w);
+            }
         }
         let Some(conv) = w.sessions.get(&key).cloned() else {
             return self.hand_back(
@@ -1940,8 +2282,48 @@ impl Daemon {
         self.resume(issue, &repo, &pr, &conv, &Wake::CiFailed(&checks))
     }
 
+    /// Resumes the session that wrote `pr`, which conflicts with the default
+    /// branch, to rebase it before anyone reviews it. Without a free slot it
+    /// waits; without a session to resume the issue goes to you. `from` is
+    /// the label the issue carries: `dispatch:ci` or `dispatch:review`.
+    fn rebase_before_review(
+        &self,
+        issue: &Issue,
+        repo: &RepoConfig,
+        pr: &PullRequest,
+        head_sha: &str,
+        from: &'static str,
+    ) -> Result<()> {
+        let r = issue.r();
+        let wake = Wake::Conflicts {
+            head_sha,
+            approved: false,
+            from,
+        };
+        let conv = self
+            .state
+            .ci_watch()?
+            .sessions
+            .get(&History::key(r))
+            .cloned();
+        match conv {
+            Some(conv) if self.has_capacity(repo)? => self.resume(issue, repo, pr, &conv, &wake),
+            Some(_) => Ok(()),
+            None => self.hand_back(
+                r,
+                from,
+                &format!(
+                    "{}\n\nissuewright has no session of this issue to resume (it started before issuewright \
+                     recorded them). {}",
+                    wake.what(&pr.r),
+                    wake.by_hand()
+                ),
+            ),
+        }
+    }
+
     /// Resumes the conversation `conv` of `issue` for `wake`: in its old slot
-    /// when that is free, else in another one, with the transcript copied
+    /// when that is free and healthy, else in another one, with the transcript copied
     /// there.
     fn resume(
         &self,
@@ -1953,17 +2335,7 @@ impl Daemon {
     ) -> Result<()> {
         let r = issue.r();
         let what = wake.what(&pr.r);
-        let locks = self.state.locks()?;
-        let old_free = conv.slot <= repo.slots
-            && !locks
-                .iter()
-                .any(|l| l.repo.eq_ignore_ascii_case(&repo.name) && l.slot == conv.slot);
-        let index = if old_free {
-            conv.slot
-        } else {
-            self.free_slot(repo)?
-        };
-        let (slot, reset) = self.prepare_slot(repo, index, &pr.head_ref, false)?;
+        let (index, slot, reset) = self.acquire_slot(repo, Some(conv.slot), &pr.head_ref, false)?;
         let moved = slot.dir != conv.dir;
         let found = if moved {
             session::move_transcript(&conv.session_id, &conv.dir, &slot.dir)?
@@ -1987,7 +2359,6 @@ impl Daemon {
         let moved_from = moved.then_some(conv.dir.as_path());
         let prompt = match wake {
             Wake::CiFailed(checks) => session::render_ci_failed_prompt(&session::CiFailedVars {
-                mode: self.opts.mode,
                 repo: &r.repo,
                 number: r.number,
                 pr: &pr.r,
@@ -1997,23 +2368,21 @@ impl Daemon {
                 branch: &reset.branch,
                 moved_from,
             }),
-            Wake::Conflicts { head_sha, approved } => {
-                session::render_rebase_prompt(&session::RebaseVars {
-                    mode: self.opts.mode,
-                    repo: &r.repo,
-                    number: r.number,
-                    pr: &pr.r,
-                    head_sha,
-                    default_branch: &reset.default_branch,
-                    approved: *approved,
-                    dir: &slot.dir,
-                    branch: &reset.branch,
-                    moved_from,
-                })
-            }
+            Wake::Conflicts {
+                head_sha, approved, ..
+            } => session::render_rebase_prompt(&session::RebaseVars {
+                repo: &r.repo,
+                number: r.number,
+                pr: &pr.r,
+                head_sha,
+                default_branch: &reset.default_branch,
+                approved: *approved,
+                dir: &slot.dir,
+                branch: &reset.branch,
+                moved_from,
+            }),
             Wake::ChangesRequested { head_sha, round } => {
                 session::render_changes_requested_prompt(&session::ChangesRequestedVars {
-                    mode: self.opts.mode,
                     repo: &r.repo,
                     number: r.number,
                     pr: &pr.r,
@@ -2027,7 +2396,7 @@ impl Daemon {
             }
         };
         let name = r.short();
-        self.gh.edit_labels(r, &[RUNNING], wake.removes())?;
+        self.gh.edit_labels(r, &[RUNNING], &wake.removes())?;
         let started = self.launch(
             repo,
             &slot,
@@ -2071,6 +2440,18 @@ impl Daemon {
             session_id: Some(conv.session_id.clone()),
         })?;
         self.remember_conversation(r, &conv.session_id, index, &slot)?;
+        if let Wake::CiFailed(checks) = wake {
+            let mut w = self.state.ci_watch()?;
+            w.handled.insert(
+                History::key(r),
+                CiHandled {
+                    head_sha: checks.head_sha.clone(),
+                    failed_ids: checks.failed_ids.clone(),
+                    idle_since: None,
+                },
+            );
+            self.state.save_ci_watch(&w)?;
+        }
         self.gh.comment(
             r,
             &format!(
@@ -2147,6 +2528,7 @@ impl Daemon {
         let wake = Wake::Conflicts {
             head_sha: &pr.head_sha,
             approved: true,
+            from: MERGING,
         };
         match conv {
             Some(c) => self.resume(issue, &repo, &pr, &c, &wake),
@@ -2311,25 +2693,34 @@ impl Daemon {
         };
         let repo = self.cfg.repo(&lock.repo).context("repo not configured")?;
         // The label alone isn't enough: anyone with the session token can set
-        // it. The app's approving review of exactly this commit is.
-        let bot = self
-            .app
-            .as_ref()
-            .map(ReviewApp::bot_login)
-            .unwrap_or_default();
-        if !self.gh.approved_at(&rv.pr, &bot, &rv.head_sha)? {
+        // it. The app's approving review of exactly this commit is, or without
+        // the app a review comment whose marker approves it.
+        let login = self.reviewer_login(repo)?;
+        let reviews = self.gh.reviews(&rv.pr)?;
+        let (approved, missing) = if repo.review_without_app {
+            (
+                latest_marker_approves(&reviews, &login, &rv.head_sha),
+                "review comment with an approving marker",
+            )
+        } else {
+            (
+                latest_verdict_approves(&reviews, &login, &rv.head_sha),
+                "approving review",
+            )
+        };
+        if !approved {
             self.gh
                 .edit_labels(subject, &[NEEDS_INPUT], &[APPROVED, REVIEW])?;
             self.gh.comment(
                 subject,
                 &format!(
-                    "`{APPROVED}` is set, but `{bot}` has no approving review of {} at `{}`, so issuewright didn't merge. \
+                    "`{APPROVED}` is set, but `{login}` has no {missing} of {} at `{}`, so issuewright didn't merge. \
                      Replace `{NEEDS_INPUT}` with `{REVIEW}` for a fresh review.",
                     rv.pr, rv.head_sha
                 ),
             )?;
             self.log(&format!(
-                "{}: approved label without {bot}'s approval, not merged",
+                "{}: approved label without {login}'s approval, not merged",
                 lock.name
             ));
             return Ok(());
@@ -2386,6 +2777,14 @@ impl Daemon {
         done.insert(key.to_string());
         self.state.save_commented(&done)
     }
+}
+
+/// The comment that hands an epic's design to you, after `lead`.
+fn design_ready(lead: &str) -> String {
+    format!(
+        "{lead} This is the epic's design, so it waits for you: merge the PR to approve it, and the epic's other \
+         sub-issues can start. To have it changed, say what in a comment here and replace `{NEEDS_INPUT}` with `{READY}`."
+    )
 }
 
 /// After a merge of an approved PR: the label to add, the comment's
@@ -2449,6 +2848,17 @@ pub fn app_approval_warning(g: &MergeGates, slug: &str, contents: &str) -> Optio
         format!(
             "{} requires {} approving review(s) and the review app ({slug}) has Contents: {contents}, so GitHub \
              doesn't count its approval and approved PRs never merge; give the app Contents: Read and write",
+            g.default_branch, g.required_reviews
+        )
+    })
+}
+
+/// Without the review app, no approval ever comes from issuewright.
+fn no_app_approval_warning(g: &MergeGates) -> Option<String> {
+    (g.required_reviews > 0).then(|| {
+        format!(
+            "{} requires {} approving review(s), which review_without_app can't give, so a PR its reviewer approved \
+             never merges until people approve it too; use [review_app] there",
             g.default_branch, g.required_reviews
         )
     })
@@ -2574,7 +2984,7 @@ pub fn epic_fingerprint(b: &IssueBrief, blockers: &[(IssueRef, bool)]) -> String
         .labels
         .iter()
         .map(|l| l.to_lowercase())
-        .filter(|l| ![RUNNING, NEEDS_INPUT, READY].contains(&l.as_str()))
+        .filter(|l| ![RUNNING, NEEDS_INPUT, READY, EPIC].contains(&l.as_str()))
         .collect();
     labels.sort();
     let mut deps: Vec<String> = blockers
@@ -2604,6 +3014,20 @@ pub fn epic_fingerprint(b: &IssueBrief, blockers: &[(IssueRef, bool)]) -> String
 /// rather than started afresh.
 const ASKED_RESUME_DAYS: i64 = 7;
 
+/// What issuewright appends to the system prompt of a session of `kind`: when
+/// and how to ask you, and for implementing sessions the commands issuewright
+/// gives them.
+fn system_prompt(kind: Kind, issuewright: &str) -> String {
+    let questions = session::QUESTIONS.trim_end();
+    match kind {
+        Kind::Implement => format!(
+            "{questions}\n\n{}",
+            crate::tools::system_prompt(issuewright)
+        ),
+        Kind::Review | Kind::EpicCheck => questions.to_string(),
+    }
+}
+
 /// What issuewright types into a session whose question went unanswered. One line:
 /// tmux submits it with Enter.
 fn question_handoff(l: &SlotLock, timeout: u64) -> String {
@@ -2615,17 +3039,17 @@ fn question_handoff(l: &SlotLock, timeout: u64) -> String {
     match l.kind {
         Kind::Implement => format!(
             "{ask} If you have changes worth keeping, commit them and push them to `{}` with a plain `git push`. Then \
-             write the question as a comment on {s}, with everything needed to answer it without this conversation, \
+             write the question as a comment on {s}, in the form your system prompt gives, \
              and set `{NEEDS_INPUT}` (removing `{RUNNING}`). Then stop. When the issue is released again with \
              `{READY}`, issuewright resumes this conversation.",
             l.branch
         ),
         Kind::Review => format!(
-            "{ask} Write the question as a comment on {s}, with everything needed to answer it, swap `{REVIEW}` for \
+            "{ask} Write the question as a comment on {s}, in the form your system prompt gives, swap `{REVIEW}` for \
              `{NEEDS_INPUT}`, and stop. Don't approve."
         ),
         Kind::EpicCheck => format!(
-            "{ask} Write the question as a comment on {s}, with everything needed to answer it, set `{NEEDS_INPUT}` \
+            "{ask} Write the question as a comment on {s}, in the form your system prompt gives, set `{NEEDS_INPUT}` \
              (removing `{RUNNING}`), and stop."
         ),
     }
@@ -2636,9 +3060,13 @@ enum Wake<'a> {
     CiFailed(&'a Checks),
     /// The PR at `head_sha` conflicts with the default branch. Approved, the
     /// issue was `dispatch:merging` and its auto-merge is off now; otherwise
-    /// it was `dispatch:ci`, with no checks because GitHub runs none on a PR
-    /// that can't merge.
-    Conflicts { head_sha: &'a str, approved: bool },
+    /// nobody reviewed it yet. `from` is the label the issue carried:
+    /// `dispatch:merging`, or `dispatch:ci` or `dispatch:review`.
+    Conflicts {
+        head_sha: &'a str,
+        approved: bool,
+        from: &'static str,
+    },
     /// The reviewer requested changes on the PR at `head_sha`; the issue was
     /// `dispatch:changes-requested`. `round` counts from 1.
     ChangesRequested { head_sha: &'a str, round: u32 },
@@ -2653,10 +3081,7 @@ impl Wake<'_> {
     fn label(&self) -> &'static str {
         match self {
             Wake::CiFailed(_) => CI,
-            Wake::Conflicts { approved: true, .. } => MERGING,
-            Wake::Conflicts {
-                approved: false, ..
-            } => CI,
+            Wake::Conflicts { from, .. } => from,
             Wake::ChangesRequested { .. } => CHANGES,
         }
     }
@@ -2664,14 +3089,13 @@ impl Wake<'_> {
     /// The labels the resumed session no longer carries. A reviewer that
     /// requested changes may have left `dispatch:review`; the session would
     /// then count as done at once.
-    fn removes(&self) -> &'static [&'static str] {
+    fn removes(&self) -> Vec<&'static str> {
         match self {
-            Wake::CiFailed(_) => &[CI],
-            Wake::Conflicts { approved: true, .. } => &[MERGING],
-            Wake::Conflicts {
-                approved: false, ..
-            } => &[CI],
-            Wake::ChangesRequested { .. } => &[CHANGES, REVIEW],
+            Wake::CiFailed(_) => vec![CI],
+            // An approval nobody asked for doesn't outlive the rebase.
+            Wake::Conflicts { from: REVIEW, .. } => vec![REVIEW, APPROVED],
+            Wake::Conflicts { from, .. } => vec![from],
+            Wake::ChangesRequested { .. } => vec![CHANGES, REVIEW],
         }
     }
 
@@ -2686,13 +3110,15 @@ impl Wake<'_> {
             Wake::Conflicts {
                 head_sha,
                 approved: false,
+                ..
             } => format!(
-                "{pr} at `{head_sha}` conflicts with the default branch. GitHub runs no CI on a pull request that \
-                 can't merge, so it has no checks to review it by."
+                "{pr} at `{head_sha}` conflicts with the default branch, so it can't merge. It gets its review once \
+                 it's rebased and CI is green on the rebased commit."
             ),
             Wake::Conflicts {
                 head_sha,
                 approved: true,
+                ..
             } => format!(
                 "{pr} was approved at `{head_sha}`, but it conflicts with the default branch, so it can't merge. \
                  issuewright turned its auto-merge off, so a rebased commit can't merge on the old approval."
@@ -2761,6 +3187,89 @@ pub fn ci_verdict(state: Option<&str>, waited: SignedDuration) -> CiVerdict {
         Some(_) => CiVerdict::Pending,
         None if waited >= SignedDuration::from_secs(NO_CHECKS_GRACE_SECS) => CiVerdict::Green,
         None => CiVerdict::Pending,
+    }
+}
+
+/// Whether a review of a PR is worth starting.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewGate {
+    Start,
+    /// It conflicts with the default branch: the rebased commit would need
+    /// another review.
+    Rebase,
+    /// GitHub hasn't computed it yet; ask again next poll.
+    Wait,
+}
+
+/// The gate for GitHub's `mergeable` state of a PR.
+pub fn review_gate(mergeable: &str) -> ReviewGate {
+    match mergeable {
+        "CONFLICTING" => ReviewGate::Rebase,
+        "UNKNOWN" => ReviewGate::Wait,
+        _ => ReviewGate::Start,
+    }
+}
+
+/// What happens to a `dispatch:ci` PR next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterCi {
+    Wait,
+    Fix,
+    Review,
+    Rebase,
+}
+
+/// The step after `verdict`. Asks for the PR's `mergeable` state only once CI
+/// is green, with checks or without: GitHub runs no workflow on a PR that
+/// conflicts, so "no checks" can also mean "no CI yet".
+pub fn after_ci(
+    verdict: &CiVerdict,
+    mergeable: impl FnOnce() -> Result<String>,
+) -> Result<AfterCi> {
+    Ok(match verdict {
+        CiVerdict::Pending => AfterCi::Wait,
+        CiVerdict::Red => AfterCi::Fix,
+        CiVerdict::Green => match review_gate(&mergeable()?) {
+            ReviewGate::Start => AfterCi::Review,
+            ReviewGate::Rebase => AfterCi::Rebase,
+            ReviewGate::Wait => AfterCi::Wait,
+        },
+    })
+}
+
+/// How long a PR may stay red on a failure its session already handled, with
+/// no check running, before the issue goes to you. Longer than
+/// [`NO_CHECKS_GRACE_SECS`]: a re-run that registers late would otherwise turn
+/// green on an issue nobody watches any more.
+const CI_STALL_SECS: i64 = 900;
+
+/// What a red CI calls for when a session was already resumed for one.
+#[derive(Debug, PartialEq, Eq)]
+enum RedStep {
+    /// A failure no session was resumed for.
+    Resume,
+    /// The handled failure; a re-run may still register or finish.
+    Wait,
+    /// The handled failure, unchanged for [`CI_STALL_SECS`].
+    Stalled,
+}
+
+/// Compares `checks` with the failure `handled` and keeps its `idle_since`.
+/// Fewer failed checks than before are no new failure.
+fn red_step(handled: &mut CiHandled, checks: &Checks, now: Timestamp) -> RedStep {
+    if handled.head_sha != checks.head_sha || !checks.failed_ids.is_subset(&handled.failed_ids) {
+        return RedStep::Resume;
+    }
+    let red = matches!(checks.state.as_deref(), Some("FAILURE" | "ERROR"));
+    if !red || checks.running {
+        handled.idle_since = None;
+        return RedStep::Wait;
+    }
+    let since = *handled.idle_since.get_or_insert(now);
+    if now - since >= SignedDuration::from_secs(CI_STALL_SECS) {
+        RedStep::Stalled
+    } else {
+        RedStep::Wait
     }
 }
 
@@ -2841,6 +3350,16 @@ pub fn print_plan(plan: &Plan, locks: &[SlotLock]) {
     }
 }
 
+/// The log line and alarm of a slot that is set aside.
+fn unhealthy_line(repo: &RepoConfig, u: &slot_health::UnhealthySlot) -> String {
+    format!(
+        "{} slot {}: preparing it failed, set aside until a check succeeds: {}",
+        repo.short(),
+        u.slot,
+        u.error
+    )
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -2898,6 +3417,7 @@ mod tests {
             sub_issues_completed: 0,
             native_blockers: vec![],
             body_blockers: vec![],
+            lacks_design: false,
         }
     }
 
@@ -2907,6 +3427,7 @@ mod tests {
             branch: "fix/7-x".into(),
             continued: false,
             default_branch: "main".into(),
+            ended_elsewhere: vec![],
         };
         let c = claim_comment(Mode::Interactive, "app", 2, &reset, false);
         assert!(c.starts_with("issuewright claimed this issue."));
@@ -2949,6 +3470,18 @@ mod tests {
         }
         let m = question_handoff(&lock(Kind::Implement), 900);
         assert!(m.contains("git push") && m.contains("feat/7-t") && m.contains(READY));
+    }
+
+    #[test]
+    fn every_session_learns_when_and_how_to_ask() {
+        for kind in [Kind::Implement, Kind::Review, Kind::EpicCheck] {
+            let p = system_prompt(kind, "/bin/issuewright");
+            assert!(p.contains("- **A (recommended):**"), "{p}");
+            assert_eq!(
+                p.contains("/bin/issuewright session rebase"),
+                kind == Kind::Implement
+            );
+        }
     }
 
     fn lock(kind: Kind) -> SlotLock {
@@ -3069,6 +3602,20 @@ mod tests {
     }
 
     #[test]
+    fn warns_when_reviews_without_the_app_meet_required_approvals() {
+        let g = |reviews: u64| MergeGates {
+            default_branch: "main".into(),
+            required_reviews: reviews,
+            ..Default::default()
+        };
+        assert!(
+            no_app_approval_warning(&g(2))
+                .is_some_and(|w| w.contains("main requires 2 approving review(s)"))
+        );
+        assert!(no_app_approval_warning(&g(0)).is_none());
+    }
+
+    #[test]
     fn warns_about_missing_auto_merge_and_ungated_branches() {
         let g = |allow: Option<bool>, checks: bool, reviews: u64| MergeGates {
             default_branch: "main".into(),
@@ -3104,6 +3651,7 @@ mod tests {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             sub_issues: subs,
             sub_issues_closed: closed,
+            parent: None,
             body: String::new(),
             blockers: vec![],
         }
@@ -3224,7 +3772,7 @@ mod tests {
             round: 2,
         };
         assert_eq!(w.label(), CHANGES);
-        assert_eq!(w.removes(), &[CHANGES, REVIEW]);
+        assert_eq!(w.removes(), [CHANGES, REVIEW]);
         assert!(w.what(&pr).contains("round 2 of at most 3"));
         assert_eq!(
             w.log(&pr),
@@ -3257,6 +3805,115 @@ mod tests {
         // No checks yet: maybe not registered; after the grace, none exist.
         assert_eq!(ci_verdict(None, s(10)), CiVerdict::Pending);
         assert_eq!(ci_verdict(None, s(NO_CHECKS_GRACE_SECS)), CiVerdict::Green);
+    }
+
+    fn red(sha: &str, ids: &[&str]) -> Checks {
+        Checks {
+            head_sha: sha.into(),
+            state: Some("FAILURE".into()),
+            failed: ids.iter().map(|i| format!("{i}: url")).collect(),
+            failed_ids: ids.iter().map(|i| i.to_string()).collect(),
+            running: false,
+        }
+    }
+
+    fn handled(c: &Checks) -> CiHandled {
+        CiHandled {
+            head_sha: c.head_sha.clone(),
+            failed_ids: c.failed_ids.clone(),
+            idle_since: None,
+        }
+    }
+
+    #[test]
+    fn a_handled_ci_failure_resumes_no_second_time() {
+        let c = red("abc", &["lint1", "test1"]);
+        let mut h = handled(&c);
+        assert_eq!(red_step(&mut h, &c, Timestamp::now()), RedStep::Wait);
+        // One of the two passed when re-run: nothing new failed.
+        let fewer = red("abc", &["test1"]);
+        assert_eq!(red_step(&mut h, &fewer, Timestamp::now()), RedStep::Wait);
+    }
+
+    #[test]
+    fn a_new_ci_failure_resumes() {
+        let mut h = handled(&red("abc", &["lint1"]));
+        let now = Timestamp::now();
+        // The re-run failed again, another job failed, a new commit failed.
+        for c in [
+            red("abc", &["lint2"]),
+            red("abc", &["lint1", "test1"]),
+            red("def", &["lint1"]),
+        ] {
+            assert_eq!(red_step(&mut h, &c, now), RedStep::Resume, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_handled_ci_failure_that_stays_goes_to_you() {
+        let c = red("abc", &["lint1", "test1"]);
+        let mut h = handled(&c);
+        let t = Timestamp::now();
+        let s = SignedDuration::from_secs;
+        assert_eq!(red_step(&mut h, &c, t), RedStep::Wait);
+        assert_eq!(
+            red_step(&mut h, &c, t + s(CI_STALL_SECS - 1)),
+            RedStep::Wait
+        );
+        assert_eq!(red_step(&mut h, &c, t + s(CI_STALL_SECS)), RedStep::Stalled);
+
+        // A re-run in progress is no stall, even while the rollup stays red
+        // for the other check. The wait starts over once it's finished.
+        let mut rerun = red("abc", &["test1"]);
+        rerun.running = true;
+        let later = t + s(2 * CI_STALL_SECS);
+        assert_eq!(red_step(&mut h, &rerun, later), RedStep::Wait);
+        rerun.running = false;
+        assert_eq!(red_step(&mut h, &rerun, later + s(60)), RedStep::Wait);
+        assert_eq!(
+            red_step(&mut h, &rerun, later + s(60 + CI_STALL_SECS)),
+            RedStep::Stalled
+        );
+    }
+
+    #[test]
+    fn green_ci_leads_to_a_review_only_without_a_conflict() {
+        let waited = SignedDuration::from_secs(NO_CHECKS_GRACE_SECS);
+        // With green checks as much as without any.
+        for state in [Some("SUCCESS"), None] {
+            let next = |m: &str| after_ci(&ci_verdict(state, waited), || Ok(m.into())).unwrap();
+            assert_eq!(next("CONFLICTING"), AfterCi::Rebase, "{state:?}");
+            assert_eq!(next("UNKNOWN"), AfterCi::Wait, "{state:?}");
+            assert_eq!(next("MERGEABLE"), AfterCi::Review, "{state:?}");
+        }
+        // Red or running: a conflict doesn't matter yet, so it isn't asked.
+        let unasked = |v| after_ci(&v, || panic!("asked for mergeable")).unwrap();
+        assert_eq!(unasked(CiVerdict::Red), AfterCi::Fix);
+        assert_eq!(unasked(CiVerdict::Pending), AfterCi::Wait);
+        // A failed lookup doesn't pass for "no conflict".
+        assert!(after_ci(&CiVerdict::Green, || bail!("HTTP 502")).is_err());
+    }
+
+    #[test]
+    fn a_conflict_at_review_start_sends_the_pr_back_to_rebase() {
+        assert_eq!(review_gate("CONFLICTING"), ReviewGate::Rebase);
+        assert_eq!(review_gate("UNKNOWN"), ReviewGate::Wait);
+        assert_eq!(review_gate("MERGEABLE"), ReviewGate::Start);
+
+        let pr = IssueRef::new("acme/app", 9);
+        let wake = |from| Wake::Conflicts {
+            head_sha: "abc1234def",
+            approved: false,
+            from,
+        };
+        // The resumed session must not keep dispatch:review: it would count
+        // as done at once.
+        let w = wake(REVIEW);
+        assert_eq!(w.label(), REVIEW);
+        assert_eq!(w.removes(), [REVIEW, APPROVED]);
+        assert_eq!(w.task(), "rebase it");
+        assert!(!w.what(&pr).contains("approved"), "{}", w.what(&pr));
+        assert_eq!(wake(CI).removes(), [CI]);
     }
 
     #[test]

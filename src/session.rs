@@ -8,18 +8,25 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use crate::config::{Config, RepoConfig, expand_home, home_dir};
-use crate::model::{IssueRef, Snapshot};
+use crate::github::{Verdict, review_marker};
+use crate::model::{IssueRef, IssueStatus, Snapshot, TYPE_DESIGN};
 use crate::slots::Slot;
 use crate::state::{Kind, Mode, ReviewedPr};
 
 pub const DEFAULT_PROMPT: &str = include_str!("prompt.md");
 pub const DEFAULT_REVIEW_PROMPT: &str = include_str!("review_prompt.md");
 pub const DEFAULT_PR_REVIEW_PROMPT: &str = include_str!("pr_review_prompt.md");
+/// Added to the implement prompt, built-in or configured, for a
+/// `type:design` issue.
+pub const DESIGN_PROMPT: &str = include_str!("design_prompt.md");
 pub const DEFAULT_EPIC_CHECK_PROMPT: &str = include_str!("epic_check_prompt.md");
 pub const CI_FAILED_PROMPT: &str = include_str!("ci_failed_prompt.md");
 pub const REBASE_PROMPT: &str = include_str!("rebase_prompt.md");
 pub const CHANGES_REQUESTED_PROMPT: &str = include_str!("changes_requested_prompt.md");
 pub const ANSWERED_PROMPT: &str = include_str!("answered_prompt.md");
+/// When a session asks you and the form of its question, for the system prompt
+/// of every session. `watch` and people rely on that form.
+pub const QUESTIONS: &str = include_str!("questions.md");
 
 /// How a session's conversation starts.
 pub enum Start<'a> {
@@ -203,7 +210,6 @@ pub fn move_transcript(id: &str, from: &Path, to: &Path) -> Result<bool> {
 /// Variables of the message that resumes a session after CI failed.
 pub struct CiFailedVars<'a> {
     pub repo: &'a str,
-    pub mode: Mode,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
@@ -225,7 +231,6 @@ pub fn render_ci_failed_prompt(v: &CiFailedVars) -> String {
             .join("\n")
     };
     CI_FAILED_PROMPT
-        .replace("{mode}", &v.mode.to_string())
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{pr_number}", &v.pr.number.to_string())
@@ -237,17 +242,16 @@ pub fn render_ci_failed_prompt(v: &CiFailedVars) -> String {
         .replace("{moved_note}", &moved_note(v.moved_from))
 }
 
-/// Variables of the message that resumes a session to rebase its approved
-/// PR, which conflicts with the default branch.
+/// Variables of the message that resumes a session to rebase its PR,
+/// which conflicts with the default branch.
 pub struct RebaseVars<'a> {
     pub repo: &'a str,
-    pub mode: Mode,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
     pub default_branch: &'a str,
-    /// Whether the PR was approved (`dispatch:merging`), rather than
-    /// waiting for CI that GitHub never ran because of the conflict.
+    /// Whether the PR was approved (`dispatch:merging`), rather than still
+    /// waiting for its review.
     pub approved: bool,
     pub dir: &'a Path,
     pub branch: &'a str,
@@ -259,12 +263,11 @@ pub fn render_rebase_prompt(v: &RebaseVars) -> String {
         "{pr} was approved at `{head_sha}`, but it conflicts with `{default_branch}`, so it can't merge. \
          issuewright turned its auto-merge off, so nothing merges before the rebased PR is reviewed again."
     } else {
-        "{pr} at `{head_sha}` conflicts with `{default_branch}`. GitHub runs no CI on a pull request that \
-         can't merge, so it has no checks and can't be reviewed until it's rebased."
+        "{pr} at `{head_sha}` conflicts with `{default_branch}`, so it can't merge. The review \
+         starts once the PR is rebased and CI is green on the rebased commit."
     };
     REBASE_PROMPT
         .replace("{situation}", situation)
-        .replace("{mode}", &v.mode.to_string())
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{pr}", &v.pr.to_string())
@@ -279,7 +282,6 @@ pub fn render_rebase_prompt(v: &RebaseVars) -> String {
 /// requested changes.
 pub struct ChangesRequestedVars<'a> {
     pub repo: &'a str,
-    pub mode: Mode,
     pub number: u64,
     pub pr: &'a IssueRef,
     pub head_sha: &'a str,
@@ -293,7 +295,6 @@ pub struct ChangesRequestedVars<'a> {
 
 pub fn render_changes_requested_prompt(v: &ChangesRequestedVars) -> String {
     CHANGES_REQUESTED_PROMPT
-        .replace("{mode}", &v.mode.to_string())
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{pr_number}", &v.pr.number.to_string())
@@ -378,10 +379,51 @@ pub struct ReviewVars<'a> {
     pub branch: &'a str,
     pub review: &'a ReviewedPr,
     pub epic: String,
+    /// `review_without_app`.
+    pub without_app: bool,
+}
+
+/// Fills in how a reviewer gives its verdict: with GitHub's approve and
+/// request changes as the review app, or as a comment with a marker without
+/// it. The texts hold variables of their own, so this runs first.
+fn render_verdicts(template: &str, without_app: bool) -> String {
+    let (review_as, approve, request_changes) = if without_app {
+        let cmd = |v: Verdict| {
+            format!(
+                "`gh pr review {{pr_number}} --repo {{repo}} --comment --body-file -` (the body's first line is exactly \
+                 `{}`, which GitHub doesn't show; your text follows below it)",
+                review_marker(v, "{head_sha}")
+            )
+        };
+        (
+            "You act under the account the sessions open PRs with, and GitHub accepts neither an approval nor a \
+             change request from a PR's author. So your review is a review comment, and its first line tells \
+             issuewright the verdict.",
+            cmd(Verdict::Approved),
+            cmd(Verdict::ChangesRequested),
+        )
+    } else {
+        (
+            "You act as the review app, not as the PR's author, so your review counts toward the repository's \
+             required approvals.",
+            "`gh pr review {pr_number} --repo {repo} --approve --body-file -`".to_string(),
+            "`gh pr review {pr_number} --repo {repo} --request-changes --body-file -`".to_string(),
+        )
+    };
+    template
+        .replace("{review_as}", review_as)
+        .replace("{approve}", &approve)
+        .replace("{request_changes}", &request_changes)
+}
+
+/// Whether a reviewer prompt template works with `review_without_app`: it
+/// leaves the approving command to [`render_verdicts`].
+pub fn works_without_app(template: &str) -> bool {
+    template.contains("{approve}") && template.contains("{request_changes}")
 }
 
 pub fn render_review_prompt(template: &str, v: &ReviewVars) -> String {
-    template
+    render_verdicts(template, v.without_app)
         .replace("{repo}", v.repo)
         .replace("{number}", &v.number.to_string())
         .replace("{title}", v.title)
@@ -399,10 +441,12 @@ pub struct PrReviewVars<'a> {
     pub title: &'a str,
     pub branch: &'a str,
     pub review: &'a ReviewedPr,
+    /// `review_without_app`.
+    pub without_app: bool,
 }
 
 pub fn render_pr_review_prompt(template: &str, v: &PrReviewVars) -> String {
-    template
+    render_verdicts(template, v.without_app)
         .replace("{repo}", v.repo)
         .replace("{title}", v.title)
         .replace("{branch}", v.branch)
@@ -438,6 +482,16 @@ pub fn load_template(cfg: &Config, kind: Kind) -> Result<String> {
         Kind::EpicCheck => (&cfg.epic_check_prompt_template, DEFAULT_EPIC_CHECK_PROMPT),
     };
     read_template(file.as_deref(), builtin)
+}
+
+/// The implement template for `issue`, with what a design needs besides.
+pub fn implement_template(cfg: &Config, issue: &IssueStatus) -> Result<String> {
+    let mut t = load_template(cfg, Kind::Implement)?;
+    if issue.has_label(TYPE_DESIGN) {
+        t.push_str("\n\n");
+        t.push_str(DESIGN_PROMPT);
+    }
+    Ok(t)
 }
 
 /// The prompt template of a PR reviewed on its own.
@@ -817,6 +871,29 @@ mod tests {
         issuewright: "/bin/issuewright",
     };
 
+    /// Whatever the mode, a question goes to GitHub, not to the terminal.
+    fn asks_on_github(prompt: &str) {
+        assert!(prompt.contains("dispatch:needs-input"), "{prompt}");
+        assert!(prompt.contains("system prompt gives"), "{prompt}");
+        assert!(!prompt.contains("ask the user here"), "{prompt}");
+    }
+
+    #[test]
+    fn question_form_is_short_and_starts_with_the_recommendation() {
+        let form = QUESTIONS
+            .split_once("**Question:**")
+            .unwrap()
+            .1
+            .split_once("<details>")
+            .unwrap()
+            .0;
+        let lines: Vec<&str> = form.trim().lines().collect();
+        assert!(lines.len() <= 4, "{form}");
+        assert!(lines[1].starts_with("- **A (recommended):**"), "{form}");
+        assert!(lines[2].starts_with("- **B:**"), "{form}");
+        assert!(QUESTIONS.contains("</details>"));
+    }
+
     #[test]
     fn read_rule_prefixes() {
         assert_eq!(read_rules("~/.kube"), ["Read(~/.kube)", "Read(~/.kube/**)"]);
@@ -857,6 +934,40 @@ mod tests {
         ] {
             assert!(!p.contains(var), "{var} not rendered");
         }
+        assert!(!p.contains("ask the user here") && !p.contains("Ask for confirmation"));
+        assert!(p.contains("--add-label dispatch:needs-input --remove-label dispatch:running"));
+    }
+
+    #[test]
+    fn only_a_design_issue_gets_the_design_brief() {
+        let cfg: Config = toml::from_str("[[repo]]\nname = \"acme/app\"\n").unwrap();
+        let prompt = |labels: &[&str]| {
+            let issue = IssueStatus {
+                r: IssueRef::new("acme/app", 7),
+                title: "Design".into(),
+                state: crate::model::IssueState::Open,
+                labels: labels.iter().map(|l| l.to_string()).collect(),
+                created_at: jiff::Timestamp::now(),
+                closed_at: None,
+                merged_pr: None,
+            };
+            let v = PromptVars {
+                repo: "acme/app",
+                number: 7,
+                title: "Design",
+                mode: Mode::Interactive,
+                branch: "feat/7-design",
+                continued: false,
+                epic: "acme/app#1 (Epic)".into(),
+                blockers: "none".into(),
+            };
+            render_prompt(&implement_template(&cfg, &issue).unwrap(), &v)
+        };
+        let design = prompt(&[TYPE_DESIGN]);
+        assert!(design.contains("This issue is the design of the epic"));
+        assert!(design.contains("`Closes #7`, then `dispatch:ci`"));
+        assert!(!design.contains("{number}"));
+        assert!(!prompt(&["enhancement"]).contains("This issue is the design of the epic"));
     }
 
     #[test]
@@ -1200,8 +1311,12 @@ deny = ["Bash(rm -rf *)"]
                 branch: "fix/7-fix-it",
                 review: &review,
                 epic: "none".into(),
+                without_app: false,
             },
         );
+        assert!(p.contains("gh pr review 9 --repo acme/app --approve --body-file -"));
+        assert!(p.contains("gh pr review 9 --repo acme/app --request-changes --body-file -"));
+        assert!(!p.contains("issuewright-review:"));
         assert!(p.contains("pull request acme/app#9 for issue acme/app#7: Fix it"));
         assert!(p.contains("gh pr diff 9 --repo acme/app"));
         assert!(p.contains("`abc123`"));
@@ -1214,9 +1329,53 @@ deny = ["Bash(rm -rf *)"]
             "{pr_number}",
             "{head_sha}",
             "{epic}",
+            "{review_as}",
+            "{approve}",
+            "{request_changes}",
         ] {
             assert!(!p.contains(var), "{var} not rendered");
         }
+    }
+
+    #[test]
+    fn without_the_app_a_reviewer_posts_markers() {
+        let review = ReviewedPr {
+            pr: IssueRef::new("acme/app", 9),
+            head_sha: "abc123".into(),
+        };
+        let issue = render_review_prompt(
+            DEFAULT_REVIEW_PROMPT,
+            &ReviewVars {
+                repo: "acme/app",
+                number: 7,
+                title: "Fix it",
+                branch: "fix/7-fix-it",
+                review: &review,
+                epic: "none".into(),
+                without_app: true,
+            },
+        );
+        let pr = render_pr_review_prompt(
+            DEFAULT_PR_REVIEW_PROMPT,
+            &PrReviewVars {
+                repo: "acme/app",
+                title: "Part one",
+                branch: "feat/7-part-one",
+                review: &review,
+                without_app: true,
+            },
+        );
+        for p in [issue, pr] {
+            assert!(p.contains("gh pr review 9 --repo acme/app --comment --body-file -"));
+            for v in [Verdict::Approved, Verdict::ChangesRequested] {
+                assert!(p.contains(&format!("`{}`", review_marker(v, "abc123"))));
+            }
+            assert!(!p.contains("--approve") && !p.contains("--request-changes"));
+            assert!(!p.contains("the review app"));
+        }
+        assert!(works_without_app(DEFAULT_REVIEW_PROMPT));
+        assert!(works_without_app(DEFAULT_PR_REVIEW_PROMPT));
+        assert!(!works_without_app("gh pr review --approve"));
     }
 
     #[test]
@@ -1232,8 +1391,10 @@ deny = ["Bash(rm -rf *)"]
                 title: "Part one",
                 branch: "feat/7-part-one",
                 review: &review,
+                without_app: false,
             },
         );
+        assert!(p.contains("gh pr review 9 --repo acme/app --approve --body-file -"));
         assert!(p.contains("pull request acme/app#9: Part one"));
         assert!(p.contains("repos/acme/app/issues/9/labels"));
         assert!(!p.contains("gh issue edit"));
@@ -1267,7 +1428,6 @@ deny = ["Bash(rm -rf *)"]
             "lint: https://ci/2".to_string(),
         ];
         let v = CiFailedVars {
-            mode: Mode::Interactive,
             repo: "acme/app",
             number: 7,
             pr: &pr,
@@ -1282,7 +1442,7 @@ deny = ["Bash(rm -rf *)"]
         assert!(p.contains("- test: https://ci/1\n- lint: https://ci/2"));
         assert!(p.contains("gh issue edit 7 --repo acme/app --add-label dispatch:ci"));
         assert!(p.contains("than before (`/slots/app/1`)"));
-        assert!(p.contains("runs in interactive mode"));
+        asks_on_github(&p);
         assert!(!p.contains('{'), "unrendered variable in {p}");
     }
 
@@ -1291,7 +1451,6 @@ deny = ["Bash(rm -rf *)"]
         let pr = IssueRef::new("acme/app", 9);
         let render = |approved| {
             render_rebase_prompt(&RebaseVars {
-                mode: Mode::Unattended,
                 repo: "acme/app",
                 number: 7,
                 pr: &pr,
@@ -1305,7 +1464,7 @@ deny = ["Bash(rm -rf *)"]
         };
         let unreviewed = render(false);
         assert!(
-            unreviewed.contains("acme/app#9 at `abc123` conflicts with `main`. GitHub runs no CI")
+            unreviewed.contains("acme/app#9 at `abc123` conflicts with `main`, so it can't merge.")
         );
         assert!(!unreviewed.contains("approved"));
         assert!(
@@ -1317,7 +1476,7 @@ deny = ["Bash(rm -rf *)"]
         assert!(p.contains("`git rebase origin/main` outside the sandbox"));
         assert!(p.contains("gh issue edit 7 --repo acme/app --add-label dispatch:ci"));
         assert!(!p.contains("another directory"));
-        assert!(p.contains("runs in unattended mode"));
+        asks_on_github(&p);
         assert!(!p.contains('{'), "unrendered variable in {p}");
     }
 
@@ -1325,7 +1484,6 @@ deny = ["Bash(rm -rf *)"]
     fn changes_requested_prompt_renders_all_variables() {
         let pr = IssueRef::new("acme/app", 9);
         let p = render_changes_requested_prompt(&ChangesRequestedVars {
-            mode: Mode::Unattended,
             repo: "acme/app",
             number: 7,
             pr: &pr,
@@ -1341,7 +1499,7 @@ deny = ["Bash(rm -rf *)"]
         assert!(p.contains("gh pr view 9 --repo acme/app"));
         assert!(p.contains("gh issue edit 7 --repo acme/app --add-label dispatch:ci"));
         assert!(p.contains("than before (`/slots/app/2`)"));
-        assert!(p.contains("runs in unattended mode"));
+        asks_on_github(&p);
         assert!(!p.contains('{'), "unrendered variable in {p}");
     }
 
@@ -1408,6 +1566,7 @@ deny = ["Bash(rm -rf *)"]
         );
         assert!(p.contains("epic acme/app#40: Epic"));
         assert!(p.contains("gh issue close 40 --repo acme/app"));
+        asks_on_github(&p);
         for var in [
             "{repo}",
             "{number}",
