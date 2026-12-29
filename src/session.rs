@@ -950,6 +950,7 @@ mod tests {
                 created_at: jiff::Timestamp::now(),
                 closed_at: None,
                 merged_pr: None,
+                merges: vec![],
             };
             let v = PromptVars {
                 repo: "acme/app",

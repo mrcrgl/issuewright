@@ -343,6 +343,11 @@ pub struct RepoConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub max_budget_usd: Option<f64>,
+    /// Shell command printing the full SHA of every commit that runs now, one
+    /// per line. Decides when a blocker marked `(deployed)` is; without it,
+    /// none is.
+    #[serde(default)]
+    pub deployed_command: Option<String>,
     /// The slot's `target/` is removed before a claim once it exceeds this.
     #[serde(default)]
     pub target_dir_max_gb: Option<u64>,

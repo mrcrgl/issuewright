@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::model::IssueRef;
+use crate::model::{Dependency, IssueRef, Stage, merge_dependencies};
 
 static HEADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$").unwrap());
@@ -17,6 +17,10 @@ static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+
+/// What the blocker has to reach, right after its reference.
+static MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*\(\s*(?:(released)|(deployed))\s*\)").unwrap());
 
 /// A section that opens with this declares no blockers: "None.", "n/a",
 /// "No blockers", "Keine". References after it are context, such as a
@@ -43,9 +47,10 @@ fn is_dependencies_heading(text: &str) -> bool {
 }
 
 /// Issue references under the `Dependencies / Blockers` heading, in order,
-/// without duplicates. Bare `#123` refers to `repo`.
-pub fn dependency_refs(body: &str, repo: &str) -> Vec<IssueRef> {
-    let mut out: Vec<IssueRef> = Vec::new();
+/// without duplicates, with their `(released)` and `(deployed)` markers. Bare
+/// `#123` refers to `repo`.
+pub fn dependencies(body: &str, repo: &str) -> Vec<Dependency> {
+    let mut out: Vec<Dependency> = Vec::new();
     let mut in_section = false;
     let mut section_level = 0;
     let mut in_fence = false;
@@ -96,12 +101,18 @@ pub fn dependency_refs(body: &str, repo: &str) -> Vec<IssueRef> {
                     _ => IssueRef::new(repo, n),
                 }
             };
-            if !out.iter().any(|x| x.key() == r.key()) {
-                out.push(r);
+            let mut d = Dependency::from(r);
+            if let Some(m) = MARKER.captures(&line[c.get(0).unwrap().end()..]) {
+                d.stages.insert(if m.get(1).is_some() {
+                    Stage::Released
+                } else {
+                    Stage::Deployed
+                });
             }
+            out.push(d);
         }
     }
-    out
+    merge_dependencies(out)
 }
 
 #[cfg(test)]
@@ -109,10 +120,58 @@ mod tests {
     use super::*;
 
     fn refs(body: &str) -> Vec<String> {
-        dependency_refs(body, "acme/app")
+        dependencies(body, "acme/app")
             .iter()
-            .map(|r| r.to_string())
+            .map(|d| d.r.to_string())
             .collect()
+    }
+
+    fn marked(body: &str) -> Vec<(u64, Vec<Stage>)> {
+        dependencies(
+            &format!("### Dependencies / Blockers\n\n{body}"),
+            "acme/app",
+        )
+        .into_iter()
+        .map(|d| (d.r.number, d.stages.into_iter().collect()))
+        .collect()
+    }
+
+    #[test]
+    fn markers_set_what_a_blocker_has_to_reach() {
+        use Stage::*;
+        assert_eq!(
+            marked(
+                "- #1 (released)\n- acme/web#2 (Deployed): then drop the column\n\
+                 - https://github.com/acme/ops/issues/3 (DEPLOYED)\n- #4(released), #5\n"
+            ),
+            [
+                (1, vec![Released]),
+                (2, vec![Deployed]),
+                (3, vec![Deployed]),
+                (4, vec![Released]),
+                (5, vec![]),
+            ]
+        );
+        // Named twice: everything asked for counts.
+        assert_eq!(
+            marked("- #1\n- #1 (deployed)\n- #1 (released)\n"),
+            [(1, vec![Released, Deployed])]
+        );
+    }
+
+    #[test]
+    fn other_text_after_a_reference_is_no_marker() {
+        for text in [
+            "#1 (needs the API)",
+            "#1 (not released)",
+            "#1 (released in May)",
+            "#1 is (deployed)",
+            "#1 released",
+            "(released) #1",
+        ] {
+            assert_eq!(marked(text), [(1, vec![])], "{text}");
+        }
+        assert!(marked("None.\n- #1 (released)").is_empty());
     }
 
     #[test]

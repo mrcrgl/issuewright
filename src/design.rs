@@ -77,6 +77,7 @@ mod tests {
             created_at: Timestamp::now(),
             closed_at: None,
             merged_pr: None,
+            merges: vec![],
         }
     }
 

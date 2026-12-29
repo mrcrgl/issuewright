@@ -12,6 +12,7 @@ mod graph;
 mod health;
 mod hook;
 mod model;
+mod rollout;
 mod scheduler;
 mod session;
 mod setup_app;

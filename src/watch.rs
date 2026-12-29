@@ -956,6 +956,28 @@ fn pipeline_rows(cfg: &Config, v: &View) -> Rows {
             );
         }
     }
+    // Merged work that ready issues wait to see released or deployed.
+    for s in &v.stalls {
+        let End::Rollout(stage, _) = &s.end else {
+            continue;
+        };
+        let what = match stage {
+            Stage::Released => "to release",
+            Stage::Deployed => "to deploy",
+        };
+        out.push(
+            Line::from(vec![
+                Span::styled(format!("{what:<13}"), Style::new().fg(Color::Blue)),
+                Span::styled(
+                    format!("{:<w$} ", clip(&v.name(&s.at), NAME_MAX)),
+                    Style::new().bold(),
+                ),
+                Span::raw(format!("{}, holds {}  ", s.end.describe(), s.held)),
+                Span::styled(s.title.clone(), dim()),
+            ]),
+            target(&s.at),
+        );
+    }
     if out.lines.is_empty() {
         out.push(Line::styled("nothing in flight", dim()), None);
     }
@@ -994,7 +1016,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
     let frees = |r: &IssueRef| {
         v.stalls
             .iter()
-            .find(|s| s.at.key() == r.key())
+            .find(|s| s.at.key() == r.key() && !matches!(s.end, End::Rollout(..)))
             .map_or(0, |s| s.held)
     };
     for l in &v.locks {
@@ -1073,11 +1095,12 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 format!("can't be looked up ({w}): fix the reference in {held}")
             }
             End::NoDesign => "epic without a design: add a type:design sub-issue".into(),
+            End::Undetermined(..) => format!("{}; holds {held}", s.end.describe()),
             End::Cycle(m) => format!(
                 "deadlock: {} wait on each other; drop one dependency",
                 v.names(m, &s.at)
             ),
-            End::NeedsInput | End::Moving(_) | End::Queued(_) => continue,
+            End::NeedsInput | End::Moving(_) | End::Queued(_) | End::Rollout(..) => continue,
         };
         out.push(Ask {
             tag: "unblock",
@@ -1663,6 +1686,7 @@ hint: a continuation line
             done: false,
             epic: epic.map(|e| IssueRef::new("o/a", e)),
             blockers: blockers.iter().map(|b| IssueRef::new("o/a", *b)).collect(),
+            unreached: vec![],
             unresolved: None,
             lacks_design: false,
             progress: None,
@@ -1745,6 +1769,35 @@ hint: a continuation line
         };
         assert_eq!(tags(status("")), [("unblock", 1)]);
         assert_eq!(tags(status(NEEDS_INPUT)), [("answer", 11)]);
+    }
+
+    #[test]
+    fn a_rollout_is_yours_only_when_it_cant_be_determined() {
+        let cfg = config("");
+        let status = |state: StageState| {
+            let mut waiting = node(2, READY, None, &[]);
+            waiting.unreached = vec![graph::Unreached {
+                issue: IssueRef::new("o/a", 1),
+                title: "t1".into(),
+                stage: Stage::Released,
+                state,
+            }];
+            view(Status {
+                graph: vec![waiting],
+                ..Status::default()
+            })
+        };
+        let v = status(StageState::NotReleased);
+        assert!(asks(&cfg, &v).is_empty());
+        let t = text(&pipeline_rows(&cfg, &v));
+        assert!(t[0].starts_with("to release"), "{t:?}");
+        assert!(t[0].contains("waiting for a release, holds 1"), "{t:?}");
+
+        let v = status(StageState::Unknown("HTTP 502".into()));
+        let a = asks(&cfg, &v);
+        assert_eq!((a[0].tag, a[0].issue.number, a[0].frees), ("unblock", 1, 1));
+        assert!(a[0].what.contains("HTTP 502"), "{}", a[0].what);
+        assert_eq!(text(&pipeline_rows(&cfg, &v)), ["nothing in flight"]);
     }
 
     #[test]

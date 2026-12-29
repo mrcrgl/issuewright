@@ -15,12 +15,15 @@ use jiff::{SignedDuration, Timestamp};
 use crate::app::ReviewApp;
 use crate::config::{Config, MergeMethod, RepoConfig};
 use crate::github::{
-    Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot, latest_marker_approves,
-    latest_verdict_approves,
+    Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot, fetch_statuses,
+    latest_marker_approves, latest_verdict_approves,
 };
 use crate::health::{self, Alarms, Backoff, Event};
 use crate::model::*;
-use crate::scheduler::{Capacity, Entry, History, Plan, Policy, Verdict, schedule};
+use crate::rollout::{self, Rollouts};
+use crate::scheduler::{
+    Capacity, Entry, History, Plan, Policy, Standing, Verdict, judge, schedule,
+};
 use crate::session;
 use crate::slot_health::{self, NoFreeSlot};
 use crate::slots::{self, Slot};
@@ -75,6 +78,8 @@ pub struct Daemon {
     /// Issues whose session failed to start, or whose CI or merge check
     /// failed, wait a little longer after each failure.
     backoff: RefCell<Backoff<(String, u64)>>,
+    /// How far blockers marked `(released)` or `(deployed)` are.
+    rollouts: RefCell<Rollouts>,
     /// Why new sessions wait for resources, if they do.
     hold: Option<String>,
     /// Whether that is only the load: a P0 issue still starts then.
@@ -158,6 +163,7 @@ impl Daemon {
             errors: RefCell::default(),
             alarms: Alarms::default(),
             backoff: RefCell::default(),
+            rollouts: RefCell::default(),
             hold: None,
             hold_is_load: false,
         })
@@ -263,6 +269,28 @@ impl Daemon {
         Ok(snap)
     }
 
+    /// The snapshot that schedules a poll: with the stages of the blockers
+    /// ready issues wait on.
+    fn poll_snapshot(&self) -> Result<Snapshot> {
+        let mut snap = self.snapshot()?;
+        self.rollouts.borrow_mut().begin_poll();
+        let deps = rollout::wanted(&snap);
+        self.resolve_stages(&deps, &mut snap);
+        Ok(snap)
+    }
+
+    fn resolve_stages(&self, deps: &[Dependency], snap: &mut Snapshot) {
+        let commands = self
+            .cfg
+            .repos
+            .iter()
+            .filter_map(|r| Some((r.name.to_lowercase(), r.deployed_command.clone()?)))
+            .collect();
+        self.rollouts
+            .borrow_mut()
+            .resolve(&self.gh, &commands, &self.policy(), deps, snap);
+    }
+
     fn policy(&self) -> Policy {
         Policy {
             blocker_done: self.cfg.blocker_done,
@@ -328,7 +356,7 @@ impl Daemon {
             Some(self.state.instance_lock()?)
         };
         if self.opts.dry_run {
-            let snap = self.snapshot()?;
+            let snap = self.poll_snapshot()?;
             let locks = self.state.locks()?;
             let plan = schedule(
                 &snap,
@@ -681,7 +709,7 @@ impl Daemon {
     fn cycle(&mut self) -> Result<Vec<SlotLock>> {
         // First, so that a slow or failing poll doesn't let a token expire.
         self.refresh_tokens();
-        let mut snap = self.snapshot()?;
+        let mut snap = self.poll_snapshot()?;
         self.move_review_labels_to_issues(&snap)?;
         if self.opts.mode == Mode::Interactive {
             self.close_done(&snap)?;
@@ -1647,7 +1675,12 @@ impl Daemon {
             if !epic_needs_check(b) {
                 continue;
             }
-            let blockers = self.blockers_done(snap, &b.blockers)?;
+            // A parked epic isn't checked anyway: don't look anything up.
+            let blockers = if b.has_label(STATUS_BLOCKED) {
+                vec![]
+            } else {
+                self.blockers_done(snap, &b.blockers)?
+            };
             let last = checked.get(&epic_key(&b.r));
             if let Err(why) = epic_check_due(b, &blockers, last) {
                 self.epic_notes.push(why);
@@ -1667,35 +1700,28 @@ impl Daemon {
         Ok(())
     }
 
-    /// Each of `blockers` with whether it's done: as the scheduler judges it
-    /// when the snapshot has it, else done once closed as completed.
+    /// Each of `blockers` with whether it's done, as the scheduler judges it.
     fn blockers_done(
         &self,
         snap: &Snapshot,
-        blockers: &[IssueRef],
+        blockers: &[Dependency],
     ) -> Result<Vec<(IssueRef, bool)>> {
+        let mut known = Snapshot::default();
+        let mut missing = Vec::new();
+        for d in blockers {
+            match snap.status(&d.r) {
+                Some(s) => {
+                    known.others.insert(d.r.key(), s.clone());
+                }
+                None => missing.push(d.r.clone()),
+            }
+        }
+        fetch_statuses(&self.gh, &missing, &mut known)?;
+        self.resolve_stages(blockers, &mut known);
         let policy = self.policy();
-        let missing: Vec<IssueRef> = blockers
-            .iter()
-            .filter(|b| snap.status(b).is_none())
-            .cloned()
-            .collect();
-        let fetched = if missing.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.gh.issue_briefs(&missing)?
-        };
         Ok(blockers
             .iter()
-            .map(|b| {
-                let done = match snap.status(b) {
-                    Some(s) => crate::scheduler::blocker_done(s, &policy),
-                    None => fetched
-                        .get(&b.key())
-                        .is_some_and(|x| x.state == IssueState::ClosedCompleted),
-                };
-                (b.clone(), done)
-            })
+            .map(|d| (d.r.clone(), judge(d, &known, &policy) == Standing::Done))
             .collect())
     }
 
@@ -3411,6 +3437,7 @@ mod tests {
                 created_at: Timestamp::now(),
                 closed_at: None,
                 merged_pr: None,
+                merges: vec![],
             },
             parent: None,
             sub_issue_count: 0,

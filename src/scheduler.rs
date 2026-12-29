@@ -170,6 +170,47 @@ pub fn blocker_done(s: &IssueStatus, policy: &Policy) -> bool {
         || (policy.blocker_done == BlockerDone::MergedOrClosed && s.merged_pr.is_some())
 }
 
+/// How a blocker stands, its `(released)` and `(deployed)` markers included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Holds nothing back.
+    Done,
+    /// Can't be looked up, with the reason.
+    Unresolvable(String),
+    /// Not done itself yet, or closed as not planned.
+    Open(IssueState),
+    /// Done, but it hasn't reached these stages.
+    Unreached(Vec<(Stage, StageState)>),
+}
+
+pub fn judge(d: &Dependency, snap: &Snapshot, policy: &Policy) -> Standing {
+    let key = d.r.key();
+    if let Some(why) = snap.unresolved.get(&key) {
+        return Standing::Unresolvable(why.clone());
+    }
+    let Some(s) = snap.status(&d.r) else {
+        return Standing::Unresolvable("not found".into());
+    };
+    if !blocker_done(s, policy) {
+        return Standing::Open(s.state);
+    }
+    let unreached: Vec<_> = d
+        .stages
+        .iter()
+        .map(|&stage| {
+            let state = snap.stages.get(&(key.clone(), stage)).cloned();
+            let state = state.unwrap_or_else(|| StageState::Unknown("not looked up".into()));
+            (stage, state)
+        })
+        .filter(|(_, state)| *state != StageState::Reached)
+        .collect();
+    if unreached.is_empty() {
+        Standing::Done
+    } else {
+        Standing::Unreached(unreached)
+    }
+}
+
 fn blocker_reason(
     issue: &Issue,
     snap: &Snapshot,
@@ -183,36 +224,36 @@ fn blocker_reason(
             epic.short()
         ));
     }
-    for b in issue.blockers() {
-        if let Some(why) = snap.unresolved.get(&b.key()) {
-            unresolvable.push(Unresolvable {
-                dependent: issue.r().clone(),
-                blocker: b.clone(),
-                reason: why.clone(),
-            });
-            reasons.push(format!("blocker {} can't be resolved ({why})", b.short()));
-            continue;
-        }
-        let Some(s) = snap.status(&b) else {
-            unresolvable.push(Unresolvable {
-                dependent: issue.r().clone(),
-                blocker: b.clone(),
-                reason: "not found".into(),
-            });
-            reasons.push(format!(
-                "blocker {} can't be resolved (not found)",
-                b.short()
-            ));
-            continue;
-        };
-        let merged_counts = policy.blocker_done == BlockerDone::MergedOrClosed;
-        if !blocker_done(s, policy) {
-            let what = match s.state {
-                IssueState::Open if merged_counts => "open, no merged PR",
-                IssueState::Open => "open",
-                _ => "closed as not planned",
-            };
-            reasons.push(format!("waiting on {} ({what})", b.short()));
+    for d in issue.dependencies() {
+        let b = d.r.short();
+        match judge(&d, snap, policy) {
+            Standing::Done => {}
+            Standing::Unresolvable(why) => {
+                reasons.push(format!("blocker {b} can't be resolved ({why})"));
+                unresolvable.push(Unresolvable {
+                    dependent: issue.r().clone(),
+                    blocker: d.r,
+                    reason: why,
+                });
+            }
+            Standing::Open(state) => {
+                let merged_counts = policy.blocker_done == BlockerDone::MergedOrClosed;
+                let what = match state {
+                    IssueState::Open if merged_counts => "open, no merged PR",
+                    IssueState::Open => "open",
+                    _ => "closed as not planned",
+                };
+                reasons.push(format!("waiting on {b} ({what})"));
+            }
+            Standing::Unreached(stages) => {
+                for (stage, state) in stages {
+                    let what = state.describe(stage);
+                    reasons.push(match state {
+                        StageState::Unknown(_) => format!("blocker {b}: {what}"),
+                        _ => format!("waiting on {b} ({what})"),
+                    });
+                }
+            }
         }
     }
     (!reasons.is_empty()).then(|| reasons.join("; "))
@@ -483,6 +524,7 @@ mod tests {
             created_at: t(day),
             closed_at: None,
             merged_pr: None,
+            merges: vec![],
         }
     }
 
@@ -568,7 +610,7 @@ mod tests {
         let mut sub = issue(MONO, 12, &[READY], 1);
         sub.parent = Some(IssueRef::new(MONO, 10));
         // "None beyond #10's landed slices": the parent in the body section.
-        sub.body_blockers.push(IssueRef::new(MONO, 10));
+        sub.body_blockers.push(IssueRef::new(MONO, 10).into());
         sub.native_blockers.push(IssueRef::new(MONO, 10));
         assert!(sub.blockers().is_empty());
         snap.others
@@ -636,7 +678,7 @@ mod tests {
         snap.others
             .insert(IssueRef::new(WEB, 5).key(), st(WEB, 5, &[], 1));
         let mut b = issue(MONO, 2, &[READY], 1);
-        b.body_blockers.push(IssueRef::new(WEB, 5));
+        b.body_blockers.push(IssueRef::new(WEB, 5).into());
         snap.issues.push(b);
         let p = run(&snap, &cap(5, 5));
         assert_eq!(
@@ -655,7 +697,7 @@ mod tests {
         c.native_blockers.push(IssueRef::new(MONO, 2));
         snap.issues.push(c);
         let mut d = issue(MONO, 4, &[READY], 4);
-        d.body_blockers.push(IssueRef::new(MONO, 3));
+        d.body_blockers.push(IssueRef::new(MONO, 3).into());
         snap.issues.push(d);
         // A higher priority still goes before it.
         snap.issues.push(issue(MONO, 5, &[READY, "priority:P1"], 5));
@@ -884,13 +926,62 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_blocker_holds_back_until_it_reaches_its_stage() {
+        let mut a = st(MONO, 1, &[], 1);
+        let mut b = issue(MONO, 2, &[READY], 2);
+        // The marker applies to a native link of the same issue too.
+        b.native_blockers.push(IssueRef::new(MONO, 1));
+        b.body_blockers = crate::body::dependencies("## Blockers\n- #1 (Deployed)", MONO);
+        let verdict = |a: &IssueStatus, state: Option<StageState>| {
+            let mut s = Snapshot {
+                issues: vec![b.clone()],
+                ..Snapshot::default()
+            };
+            s.others.insert(a.r.key(), a.clone());
+            if let Some(x) = state {
+                s.stages.insert((a.r.key(), Stage::Deployed), x);
+            }
+            let cap = Capacity {
+                running: 0,
+                free_slots: [(MONO.to_string(), 1)].into(),
+            };
+            schedule(&s, &policy(), &cap, &History::default()).entries[0]
+                .verdict
+                .clone()
+        };
+        let waiting = |w: &str| Verdict::Waiting(w.into());
+        assert_eq!(
+            verdict(&a, None),
+            waiting("waiting on mono#1 (open, no merged PR)")
+        );
+        a.state = IssueState::ClosedCompleted;
+        let lagging = StageState::NotDeployed {
+            lacking: 2,
+            running: 3,
+        };
+        assert_eq!(
+            verdict(&a, Some(lagging)),
+            waiting(
+                "waiting on mono#1 (merged, waiting for the deployment: 2 of 3 running commits lack it)"
+            )
+        );
+        assert_eq!(
+            verdict(&a, Some(StageState::Unknown("printed no commit".into()))),
+            waiting("blocker mono#1: can't tell whether it is deployed: printed no commit")
+        );
+        // Never looked up counts as doubt.
+        assert_ne!(verdict(&a, None), Verdict::Claim);
+        assert_eq!(verdict(&a, Some(StageState::Reached)), Verdict::Claim);
+    }
+
+    #[test]
     fn unresolvable_blocker_waits_and_is_reported() {
         let mut snap = Snapshot::default();
         let ghost = IssueRef::new("other/private", 7);
         snap.unresolved
             .insert(ghost.key(), "repository not readable".into());
         let mut b = issue(MONO, 2, &[READY], 1);
-        b.body_blockers.push(ghost.clone());
+        b.body_blockers.push(ghost.clone().into());
         snap.issues.push(b);
         let p = run(&snap, &cap(5, 5));
         assert!(
