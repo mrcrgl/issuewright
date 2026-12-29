@@ -164,6 +164,9 @@ pub struct Reset {
     /// the slot continues from it instead of the default branch.
     pub continued: bool,
     pub default_branch: String,
+    /// Git operations ended in other idle slots to free `branch`, such as
+    /// "slot 2: rebase".
+    pub ended_elsewhere: Vec<String>,
 }
 
 /// Puts the slot on a clean `branch`, keeping `target/`.
@@ -171,6 +174,8 @@ pub fn reset(slot: &Slot, branch: &str, token: &str) -> Result<Reset> {
     let dir = &slot.dir;
     // `switch -C` and `set_upstream` write the shared `.git/config`.
     clear_stale_locks(slot)?;
+    // `switch` refuses to leave an unfinished rebase or merge.
+    end_unfinished(dir, token)?;
     git(dir, token, &["fetch", "--prune", "origin"])?;
     let default = default_branch(&slot.base, token)?;
     let remote_branch = format!("origin/{branch}");
@@ -187,7 +192,7 @@ pub fn reset(slot: &Slot, branch: &str, token: &str) -> Result<Reset> {
     };
     git(dir, token, &["reset", "--hard"])?;
     git(dir, token, &["clean", "-fdx", "-e", "target/"])?;
-    release_branch(slot, branch, token)?;
+    let ended_elsewhere = release_branch(slot, branch, token)?;
     // `--no-track`: `set_upstream` below sets the tracking, and writes the
     // shared config only when it changes.
     git_writing_config(
@@ -216,6 +221,7 @@ pub fn reset(slot: &Slot, branch: &str, token: &str) -> Result<Reset> {
         branch: branch.to_string(),
         continued,
         default_branch: default,
+        ended_elsewhere,
     })
 }
 
@@ -290,26 +296,102 @@ fn make_writable(p: &Path) {
 }
 
 /// Detaches every other worktree of the base clone that has `branch` checked
-/// out. Git checks a branch out in one worktree at a time, and an idle slot
-/// keeps the branch of its last session: an issue claimed again, or its
-/// review, in another slot would otherwise fail with "already used by
-/// worktree". The caller makes sure no running session holds `branch`.
-fn release_branch(slot: &Slot, branch: &str, token: &str) -> Result<()> {
+/// out, or is in the middle of rebasing it. Git checks a branch out in one
+/// worktree at a time, and an idle slot keeps the branch of its last session:
+/// an issue claimed again, or its review, in another slot would otherwise fail
+/// with "already used by worktree". The caller makes sure no running session
+/// holds `branch`. Returns the operations it ended to do so.
+fn release_branch(slot: &Slot, branch: &str, token: &str) -> Result<Vec<String>> {
     let own = slot.dir.canonicalize().unwrap_or_else(|_| slot.dir.clone());
     let list = git(&slot.base, token, &["worktree", "list", "--porcelain"])?;
     let wanted = format!("refs/heads/{branch}");
-    let mut path: Option<PathBuf> = None;
-    for line in list.lines() {
-        if let Some(p) = line.strip_prefix("worktree ") {
-            path = Some(PathBuf::from(p));
-        } else if line.strip_prefix("branch ") == Some(wanted.as_str())
-            && let Some(p) = path.take()
-            && p.canonicalize().unwrap_or_else(|_| p.clone()) != own
-        {
-            git(&p, token, &["switch", "--detach"])?;
+    let mut ended = Vec::new();
+    for entry in list.split("\n\n") {
+        let Some(p) = entry.lines().find_map(|l| l.strip_prefix("worktree ")) else {
+            continue;
+        };
+        let p = PathBuf::from(p);
+        // The directory of a worktree git still lists may be gone.
+        if !p.is_dir() || p.canonicalize().unwrap_or_else(|_| p.clone()) == own {
+            continue;
+        }
+        let checked_out = entry
+            .lines()
+            .any(|l| l.strip_prefix("branch ") == Some(wanted.as_str()));
+        // Git lists a worktree in the middle of a rebase as detached.
+        if !checked_out && rebased_branch(&p, token)?.as_deref() != Some(wanted.as_str()) {
+            continue;
+        }
+        let ops = end_unfinished(&p, token)?;
+        if !ops.is_empty() {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            ended.push(format!("slot {name}: {}", ops.join(", ")));
+        }
+        git(&p, token, &["switch", "--detach"])?;
+    }
+    Ok(ended)
+}
+
+/// Where git keeps `name` for the worktree `dir`: a worktree's own state is
+/// in the base clone's `worktrees/<i>/`, not under `<dir>/.git`.
+fn git_path(dir: &Path, token: &str, name: &str) -> Result<PathBuf> {
+    // `join` keeps an absolute answer as it is.
+    Ok(dir.join(git(dir, token, &["rev-parse", "--git-path", name])?))
+}
+
+/// The full ref of the branch an unfinished rebase in `dir` works on.
+fn rebased_branch(dir: &Path, token: &str) -> Result<Option<String>> {
+    for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Ok(name) = std::fs::read_to_string(git_path(dir, token, state)?) {
+            return Ok(Some(name.trim().to_string()));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Operations a session can leave unfinished: what to call it, the state that
+/// shows it, and the git command that ends it. `git am` shares its directory
+/// with the apply backend of `git rebase`, so it comes before it. `sequencer`
+/// remains of a series of picks or reverts whose current one was committed.
+const UNFINISHED: [(&str, &str, &str); 7] = [
+    ("rebase", "rebase-merge", "rebase"),
+    ("am", "rebase-apply/applying", "am"),
+    ("rebase", "rebase-apply", "rebase"),
+    ("merge", "MERGE_HEAD", "merge"),
+    ("cherry-pick", "CHERRY_PICK_HEAD", "cherry-pick"),
+    ("revert", "REVERT_HEAD", "revert"),
+    ("cherry-pick or revert series", "sequencer", "cherry-pick"),
+];
+
+/// Ends the git operations a previous session left unfinished in the worktree
+/// `dir`, and returns their names. They would make `git switch` fail. What was
+/// uncommitted in them is lost, as in any reset.
+pub fn end_unfinished(dir: &Path, token: &str) -> Result<Vec<&'static str>> {
+    let mut ended = Vec::new();
+    for (name, state, command) in UNFINISHED {
+        let path = git_path(dir, token, state)?;
+        if !path.exists() {
+            continue;
+        }
+        ended.push(name);
+        if git(dir, token, &[command, "--abort"]).is_ok() && !path.exists() {
+            continue;
+        }
+        // The state is damaged, or a file is in the way of the old commit:
+        // forget the operation and stay on the current commit.
+        let _ = git(dir, token, &[command, "--quit"]);
+        let root = git_path(dir, token, state.split('/').next().unwrap_or(state))?;
+        let removed = if root.is_dir() {
+            std::fs::remove_dir_all(&root)
+        } else if root.exists() {
+            std::fs::remove_file(&root)
+        } else {
+            Ok(())
+        };
+        removed.with_context(|| format!("removing {}", root.display()))?;
+        git(dir, token, &["reset", "--hard"])?;
+    }
+    Ok(ended)
 }
 
 /// The commit `origin/<branch>` points at, after a fetch; `None` when the
@@ -547,15 +629,17 @@ pub fn branch_name(template: &str, number: u64, title: &str, labels: &[String]) 
 mod tests {
     use super::*;
 
-    /// A slot on a fresh branch pushes with a plain `git push`, without `-u`,
-    /// and never to the default branch.
-    #[test]
-    fn plain_push_creates_the_remote_branch() {
-        let root = std::env::temp_dir().join(format!("issuewright-slot-{}", std::process::id()));
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        git(dir, "", args).unwrap()
+    }
+
+    /// A temporary directory with a bare `remote.git`, whose `main` has one
+    /// empty commit, and a config with it as the only repository.
+    fn fixture(name: &str) -> (PathBuf, Config) {
+        let root = std::env::temp_dir().join(format!("issuewright-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let src = root.join("src");
         std::fs::create_dir_all(&src).unwrap();
-        let sh = |dir: &Path, args: &[&str]| git(dir, "", args).unwrap();
         sh(&src, &["init", "-q", "-b", "main"]);
         sh(
             &src,
@@ -589,6 +673,15 @@ mod tests {
             remote.to_str().unwrap()
         ))
         .unwrap();
+        (root, cfg)
+    }
+
+    /// A slot on a fresh branch pushes with a plain `git push`, without `-u`,
+    /// and never to the default branch.
+    #[test]
+    fn plain_push_creates_the_remote_branch() {
+        let (root, cfg) = fixture("slot");
+        let remote = root.join("remote.git");
         let repo = &cfg.repos[0];
         let slot = Slot::new(&cfg, repo, 1);
         ensure(&slot, repo, "", None).unwrap();
@@ -662,6 +755,112 @@ mod tests {
         // And back: slot 1 takes it again from the now idle slot 2.
         reset(&slot, "feat/1-x", "").unwrap();
         assert_eq!(sh(&slot.dir, &["branch", "--show-current"]), "feat/1-x");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Commits `text` as the content of `file`.
+    fn commit(dir: &Path, file: &str, text: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        sh(dir, &["add", file]);
+        sh(dir, &["commit", "-q", "-m", text]);
+    }
+
+    /// A fixture with slot 1 on `feat/1-x`, which has two commits to `f`.
+    fn slot_with_work(name: &str) -> (PathBuf, Config, Slot) {
+        let (root, cfg) = fixture(name);
+        let repo = &cfg.repos[0];
+        let slot = Slot::new(&cfg, repo, 1);
+        ensure(&slot, repo, "", None).unwrap();
+        sh(&slot.base, &["config", "user.name", "t"]);
+        sh(&slot.base, &["config", "user.email", "t@t"]);
+        reset(&slot, "feat/1-x", "").unwrap();
+        commit(&slot.dir, "f", "one");
+        commit(&slot.dir, "f", "two");
+        (root, cfg, slot)
+    }
+
+    /// Stops a rebase at an `edit` pick, which leaves the tree clean.
+    fn stop_mid_rebase(dir: &Path) {
+        let editor = "sequence.editor=sed -i.bak s/^pick/edit/";
+        sh(dir, &["-c", editor, "rebase", "-q", "-i", "HEAD~2"]);
+        assert_eq!(sh(dir, &["status", "--porcelain"]), "");
+        assert!(git_path(dir, "", "rebase-merge").unwrap().exists());
+        assert!(git(dir, "", &["switch", "--detach"]).is_err());
+    }
+
+    fn assert_reset_onto(slot: &Slot, branch: &str) {
+        let r = reset(slot, branch, "").unwrap();
+        assert!(!r.continued);
+        assert_eq!(sh(&slot.dir, &["branch", "--show-current"]), branch);
+        assert_eq!(sh(&slot.dir, &["status", "--porcelain"]), "");
+        assert_eq!(
+            sh(&slot.dir, &["rev-parse", "HEAD"]),
+            sh(&slot.dir, &["rev-parse", "origin/main"])
+        );
+        assert!(end_unfinished(&slot.dir, "").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_slot_left_mid_rebase_is_reset() {
+        let (root, _cfg, slot) = slot_with_work("rebase");
+        stop_mid_rebase(&slot.dir);
+        assert_reset_onto(&slot, "feat/2-y");
+        // The abort put the interrupted branch back as it was.
+        assert_eq!(
+            sh(&slot.dir, &["log", "-1", "--format=%s", "feat/1-x"]),
+            "two"
+        );
+
+        // State git can't abort is removed.
+        let state = git_path(&slot.dir, "", "rebase-merge").unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert_eq!(end_unfinished(&slot.dir, "").unwrap(), ["rebase"]);
+        assert!(!state.exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Every operation that stops at a conflict is recognized and ended.
+    #[test]
+    fn a_slot_left_mid_conflict_is_reset() {
+        let (root, _cfg, slot) = slot_with_work("conflict");
+        let dir = &slot.dir;
+        let patch = root.join("p.patch");
+        std::fs::write(&patch, sh(dir, &["format-patch", "-1", "--stdout"]) + "\n").unwrap();
+        for (i, (args, name)) in [
+            (vec!["merge", "feat/1-x"], "merge"),
+            (vec!["rebase", "--apply", "feat/1-x"], "rebase"),
+            (vec!["am", patch.to_str().unwrap()], "am"),
+            (vec!["cherry-pick", "feat/1-x"], "cherry-pick"),
+            (vec!["revert", "HEAD~1"], "revert"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Twice: ended by name, then as part of a reset.
+            sh(dir, &["switch", "-q", "-C", "other", "origin/main"]);
+            commit(dir, "f", "three");
+            commit(dir, "f", "four");
+            assert!(git(dir, "", &args).is_err(), "{name} did not stop");
+            assert_eq!(end_unfinished(dir, "").unwrap(), [name]);
+            assert_eq!(sh(dir, &["branch", "--show-current"]), "other");
+            assert!(git(dir, "", &args).is_err(), "{name} did not stop");
+            assert_reset_onto(&slot, &format!("feat/2-{i}"));
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The branch an idle slot was rebasing can be claimed in another slot.
+    #[test]
+    fn a_branch_left_mid_rebase_moves_to_another_slot() {
+        let (root, cfg, slot) = slot_with_work("rebase-elsewhere");
+        sh(&slot.dir, &["push", "-q"]);
+        stop_mid_rebase(&slot.dir);
+        let other = Slot::new(&cfg, &cfg.repos[0], 2);
+        ensure(&other, &cfg.repos[0], "", None).unwrap();
+        let r = reset(&other, "feat/1-x", "").unwrap();
+        assert!(r.continued);
+        assert_eq!(r.ended_elsewhere, ["slot 1: rebase"]);
+        assert_eq!(sh(&other.dir, &["branch", "--show-current"]), "feat/1-x");
         std::fs::remove_dir_all(&root).ok();
     }
 

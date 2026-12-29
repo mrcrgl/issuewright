@@ -1009,6 +1009,14 @@ impl Daemon {
             ));
         }
         slots::ensure(&slot, repo, token, self.signing_key(repo))?;
+        let ended = slots::end_unfinished(&slot.dir, token)?;
+        if !ended.is_empty() {
+            self.log(&format!(
+                "{} slot {index}: ended git operations left unfinished: {}",
+                repo.short(),
+                ended.join(", ")
+            ));
+        }
         let branch = if avoid_merged {
             let b = slots::unmerged_branch(branch, |b| {
                 Ok((
@@ -1034,6 +1042,12 @@ impl Daemon {
             bail!("`{branch}` is in use by {} in slot {}", l.name, l.slot);
         }
         let reset = slots::reset(&slot, &branch, token)?;
+        for ended in &reset.ended_elsewhere {
+            self.log(&format!(
+                "{} {ended} left unfinished; ended to free `{branch}`",
+                repo.short()
+            ));
+        }
         Ok((slot, reset))
     }
 
@@ -3053,6 +3067,7 @@ mod tests {
             branch: "fix/7-x".into(),
             continued: false,
             default_branch: "main".into(),
+            ended_elsewhere: vec![],
         };
         let c = claim_comment(Mode::Interactive, "app", 2, &reset, false);
         assert!(c.starts_with("issuewright claimed this issue."));

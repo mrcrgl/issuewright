@@ -279,6 +279,7 @@ The flow is the one above, with one difference: the reviewer session acts with t
 Each repository has `slots` persistent git worktrees under `<home>/slots/<repo>/<i>`, created from one `--no-checkout` clone (`.base`). On each claim, issuewright resets the slot:
 
 - remove git lock files left behind: any in the slot's own `.git/worktrees/<i>/` (a git command killed with its session leaves `HEAD.lock` there), those in the shared `.git` older than 10 minutes, and the read-only `config.lock` a session's sandbox leaves. Each one would fail the next git command with "File exists".
+- end a rebase, merge, cherry-pick, revert or `git am` a session left unfinished in the slot, which would fail the switch to the next branch. What was uncommitted in it is lost.
 - `git fetch`
 - detach any other idle slot that still has the branch checked out (git allows a branch in one worktree at a time), so an issue claimed again, or its review, can land in a different slot. A slot whose session is still running keeps it, and the claim waits.
 - `git switch -C <branch> origin/<default branch>` (or `origin/<branch>` if the branch was already pushed). A branch whose remote tip is the head of an already merged PR isn't continued: after a squash merge it would build on old code and its push would be rejected. The work then starts from the default branch on `<branch>-2` (`-3`, ...).
