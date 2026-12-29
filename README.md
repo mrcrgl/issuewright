@@ -183,6 +183,7 @@ Below are buttons for what moves it on, as far as they apply:
 | Button | What it does |
 |---|---|
 | `A`, `B`, `C` | Answer the question with this option (in [the usual form](#questions)): comment it, and swap `dispatch:needs-input` for `dispatch:ready`. If someone commented or released the issue since the overlay opened, nothing is sent. |
+| write a comment | At `dispatch:needs-input`: open a box to answer in your own words (below). |
 | release | Label an open issue without a `dispatch:*` label `dispatch:ready`, in a repository issuewright watches. At `dispatch:needs-input` without a question in the form, swap it for `dispatch:ready`, once you answered on GitHub. |
 | review again | At `dispatch:needs-input` with an open PR, such as after a failed merge: swap it for `dispatch:review`. |
 | unpark | Remove `status:blocked`. |
@@ -193,12 +194,22 @@ Below are buttons for what moves it on, as far as they apply:
 
 The actions are numbered `1`–`9`.
 
+**write a comment** opens a box in place of the buttons. Type your comment there. `Enter` starts a new line, `Ctrl-U` clears the box, and `Esc` closes it but keeps the text for when you open it again. `Tab` moves to the ways to send it:
+
+| Send | What it does |
+|---|---|
+| comment | Only comments. The labels stay as they are. |
+| comment + block | Comments, then adds `status:blocked`, so issuewright leaves the issue alone until you unpark it. Not shown when the issue is already blocked. |
+| comment + release | Comments, then swaps `dispatch:needs-input` for `dispatch:ready`, so the session starts again with your comment as the answer. As with an option, nothing is sent if someone commented since the overlay opened. Issues only, not PRs. |
+
+Pick one with its digit or `←`/`→`, and send it with `Enter`. `Shift-Tab` goes back to the text. An empty comment isn't sent. While the box is open, every key goes into it, including `o` and `q`.
+
 | Key | What it does |
 |---|---|
 | a letter, a digit, or `←`/`→` | Pick a button. Nothing is picked at first. |
 | `Enter` | Do what the picked button says. A failure is shown in red, and you can try again. |
 | `↑`/`↓`, `PgUp`/`PgDn` | Scroll the text. |
-| `o` | Open the issue on GitHub, for an answer in your own words. |
+| `o` | Open the issue on GitHub. |
 | `Esc` | Close, back to the overlay below or the panes. |
 
 Everything is done with the account issuewright uses (`gh_user`). Once something is done, the overlays close and the lists follow at issuewright's next poll.

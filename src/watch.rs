@@ -397,7 +397,7 @@ fn run_loop(cfg: &Config, term: &mut DefaultTerminal) -> Result<()> {
                     KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         return Ok(());
                     }
-                    KeyCode::Char('o') => {
+                    KeyCode::Char('o') if !o.typing() => {
                         let issue = o.issue.clone();
                         app.open_on_github(&issue);
                     }

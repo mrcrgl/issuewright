@@ -1,7 +1,9 @@
 //! The overlay `issuewright watch` opens on an issue: a header with its state
 //! and PR, why it waits, its latest comment, its text and sub-issues, and the
 //! actions that move it on. A question in the form of [`crate::question`]
-//! gets a button per option.
+//! gets a button per option; at `dispatch:needs-input` a comment can be
+//! written in your own words, and sent alone, with `status:blocked`, or as
+//! the answer that releases the issue.
 //!
 //! What it waits on comes from the screen, which knows the graph; the rest
 //! from GitHub, asked on a thread of its own so the screen never stalls.
@@ -12,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use anyhow::{Context as _, Result};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -47,6 +49,7 @@ pub struct Overlay {
     pick: Option<usize>,
     /// Why the last action failed.
     error: Option<String>,
+    draft: Draft,
     scroll: usize,
     /// Lines the text can scroll, and lines shown, at the last draw.
     max_scroll: usize,
@@ -93,6 +96,34 @@ pub enum Act {
     Close(&'static str),
     /// Show another issue.
     Open(IssueRef),
+    /// Write a comment, to send with one of [`sends`].
+    Write,
+    /// Comment this, then do what [`After`] says.
+    Comment(String, After),
+}
+
+/// What a comment written in the overlay does besides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    /// Nothing: the issue stays where it is.
+    Nothing,
+    /// Add `status:blocked`, so that issuewright leaves it alone.
+    Block,
+    /// Swap `dispatch:needs-input` for `dispatch:ready`: the comment is the
+    /// answer.
+    Release,
+}
+
+/// The comment being written, and where the keys go.
+#[derive(Debug, Default)]
+struct Draft {
+    /// The editor is open. Closing it keeps the text.
+    open: bool,
+    text: String,
+    /// Where the next character goes, in bytes.
+    cursor: usize,
+    /// The picked send button; None while typing.
+    send: Option<usize>,
 }
 
 /// What the screen does after a key or a reply.
@@ -141,6 +172,10 @@ fn buttons(d: &IssueDetails, q: Option<&Question>, ctx: &Context) -> Vec<Button>
             acts.push((format!("unpark: remove {STATUS_BLOCKED}"), Act::Unpark));
         }
         if d.has_label(NEEDS_INPUT) {
+            acts.push((
+                "write a comment: send it alone, or block or release with it".into(),
+                Act::Write,
+            ));
             if !d.is_pr && q.is_none() {
                 acts.push((
                     format!("release: swap {NEEDS_INPUT} for {READY}, once you answered"),
@@ -264,7 +299,120 @@ fn run(
                 reason.replace('_', " ")
             ))
         }
-        Act::Open(_) => unreachable!("opening an issue asks GitHub nothing"),
+        Act::Comment(body, after) => {
+            let n = r.short();
+            match after {
+                After::Nothing => {
+                    gh.comment(r, body)?;
+                    Ok(format!("commented on {n}"))
+                }
+                After::Block => {
+                    gh.comment(r, body)?;
+                    gh.edit_labels(r, &[STATUS_BLOCKED], &[]).with_context(|| {
+                        format!("the comment is on {n}, but adding {STATUS_BLOCKED} failed")
+                    })?;
+                    Ok(format!("commented on {n} and blocked it"))
+                }
+                After::Release => {
+                    match &d.last_comment {
+                        // Refuses when the issue moved on since it was read.
+                        Some(c) => gh.answer(r, &c.id, body)?,
+                        None => {
+                            gh.comment(r, body)?;
+                            gh.edit_labels(r, &[READY], &[NEEDS_INPUT]).with_context(|| {
+                                format!("the comment is on {n}, but swapping {NEEDS_INPUT} for {READY} failed")
+                            })?;
+                        }
+                    }
+                    Ok(format!("commented on {n} and released it"))
+                }
+            }
+        }
+        Act::Open(_) | Act::Write => unreachable!("asks GitHub nothing"),
+    }
+}
+
+/// The ways to send a comment on `d`.
+fn sends(d: &IssueDetails) -> Vec<(String, After)> {
+    let mut out = vec![("comment".to_string(), After::Nothing)];
+    if !d.has_label(STATUS_BLOCKED) {
+        out.push((
+            format!("comment + block: add {STATUS_BLOCKED}"),
+            After::Block,
+        ));
+    }
+    if d.has_label(NEEDS_INPUT) && !d.is_pr {
+        out.push((
+            format!("comment + release: swap {NEEDS_INPUT} for {READY}"),
+            After::Release,
+        ));
+    }
+    out
+}
+
+impl Draft {
+    fn insert(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    /// The editor's lines: a title, the text with the cursor while typing,
+    /// and the send buttons. Answers them and the line to keep in view.
+    fn lines(&self, sends: &[(String, After)], width: usize) -> (Vec<Line<'static>>, usize) {
+        let mut out = vec![
+            Line::default(),
+            Line::styled("Your comment", Style::new().bold().underlined()),
+        ];
+        let bar = Span::styled("│ ", Style::new().yellow());
+        const CURSOR: char = '▏';
+        let typing = self.send.is_none();
+        let shown = if typing {
+            format!(
+                "{}{CURSOR}{}",
+                &self.text[..self.cursor],
+                &self.text[self.cursor..]
+            )
+        } else if self.text.is_empty() {
+            String::new()
+        } else {
+            self.text.clone()
+        };
+        let mut focus = out.len();
+        let text = wrap(&shown, width.saturating_sub(2));
+        for l in text {
+            let spans = match l.split_once(CURSOR) {
+                Some((a, b)) => {
+                    focus = out.len();
+                    vec![
+                        bar.clone(),
+                        Span::raw(a.to_string()),
+                        Span::styled(CURSOR.to_string(), Style::new().yellow().bold()),
+                        Span::raw(b.to_string()),
+                    ]
+                }
+                None => vec![bar.clone(), Span::raw(l)],
+            };
+            out.push(Line::from(spans));
+        }
+        if self.text.is_empty() && !typing {
+            out.push(Line::from(vec![bar, Span::styled("(empty)", dim())]));
+        }
+        let buttons: Vec<Button> = sends
+            .iter()
+            .enumerate()
+            .map(|(i, (label, after))| Button {
+                key: char::from_digit(i as u32 + 1, 10),
+                label: label.clone(),
+                act: Act::Comment(String::new(), *after),
+            })
+            .collect();
+        let at = out.len();
+        let lines = button_lines(&buttons, self.send, width);
+        if let Some(p) = self.send {
+            focus = at + button_row(&lines, p);
+        }
+        out.extend(lines);
+        (out, focus)
     }
 }
 
@@ -283,6 +431,7 @@ impl Overlay {
             state,
             pick: None,
             error: None,
+            draft: Draft::default(),
             scroll: 0,
             max_scroll: 0,
             page: 1,
@@ -336,12 +485,21 @@ impl Overlay {
         })
     }
 
+    /// The keys go to the comment being written, `o` and `q` included.
+    pub fn typing(&self) -> bool {
+        self.draft.open
+    }
+
     /// `send` starts an action on GitHub.
     fn key_with(
         &mut self,
         k: KeyEvent,
         send: impl FnOnce(&IssueDetails, Option<&Question>, &Act) -> Receiver<Result<String>>,
     ) -> Outcome {
+        if self.draft.open {
+            self.key_draft(k, send);
+            return Outcome::Stay;
+        }
         // An action on its way is waited for: its outcome has to be seen.
         let working = matches!(self.state, State::Working(..));
         match k.code {
@@ -376,19 +534,115 @@ impl Overlay {
                 let Some(b) = self.pick.map(|p| shown.buttons[p].clone()) else {
                     return Outcome::Stay;
                 };
-                if let Act::Open(r) = b.act {
-                    return Outcome::Open(r);
-                }
-                let rx = send(&shown.details, shown.question.as_ref(), &b.act);
-                self.error = None;
-                let s = std::mem::replace(&mut self.state, State::Failed(String::new()));
-                if let State::Shown(shown) = s {
-                    self.state = State::Working(shown, b.label, rx);
+                match b.act {
+                    Act::Open(r) => return Outcome::Open(r),
+                    Act::Write => {
+                        self.error = None;
+                        self.draft.open = true;
+                        self.draft.send = None;
+                    }
+                    act => {
+                        let rx = send(&shown.details, shown.question.as_ref(), &act);
+                        self.start(b.label, rx);
+                    }
                 }
             }
             _ => {}
         }
         Outcome::Stay
+    }
+
+    /// Shows `doing` until `rx` answers.
+    fn start(&mut self, doing: String, rx: Receiver<Result<String>>) {
+        self.error = None;
+        let s = std::mem::replace(&mut self.state, State::Failed(String::new()));
+        if let State::Shown(shown) = s {
+            self.state = State::Working(shown, doing, rx);
+        }
+    }
+
+    /// A key while the comment editor is open: typing, or with Tab on the
+    /// send buttons.
+    fn key_draft(
+        &mut self,
+        k: KeyEvent,
+        send: impl FnOnce(&IssueDetails, Option<&Question>, &Act) -> Receiver<Result<String>>,
+    ) {
+        let State::Shown(shown) = &self.state else {
+            // A comment on its way is waited for.
+            return;
+        };
+        match k.code {
+            KeyCode::PageDown => return self.scroll_by(self.page as isize),
+            KeyCode::PageUp => return self.scroll_by(-(self.page as isize)),
+            _ => {}
+        }
+        let sends = sends(&shown.details);
+        let d = &mut self.draft;
+        let Some(pick) = d.send else {
+            let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            match k.code {
+                KeyCode::Esc => d.open = false,
+                KeyCode::Tab => d.send = Some(0),
+                KeyCode::Enter => d.insert('\n'),
+                KeyCode::Backspace => {
+                    if let Some(c) = d.text[..d.cursor].chars().next_back() {
+                        d.cursor -= c.len_utf8();
+                        d.text.remove(d.cursor);
+                    }
+                }
+                KeyCode::Delete if d.cursor < d.text.len() => {
+                    d.text.remove(d.cursor);
+                }
+                KeyCode::Left => {
+                    d.cursor -= d.text[..d.cursor]
+                        .chars()
+                        .next_back()
+                        .map_or(0, char::len_utf8)
+                }
+                KeyCode::Right => {
+                    d.cursor += d.text[d.cursor..].chars().next().map_or(0, char::len_utf8)
+                }
+                KeyCode::Home => d.cursor = d.text[..d.cursor].rfind('\n').map_or(0, |i| i + 1),
+                KeyCode::End => {
+                    d.cursor += d.text[d.cursor..]
+                        .find('\n')
+                        .unwrap_or(d.text.len() - d.cursor)
+                }
+                KeyCode::Char('u') if ctrl => {
+                    d.text.clear();
+                    d.cursor = 0;
+                }
+                KeyCode::Char(c) if !ctrl => d.insert(c),
+                _ => {}
+            }
+            return;
+        };
+        let last = sends.len() - 1;
+        match k.code {
+            KeyCode::Esc | KeyCode::BackTab => d.send = None,
+            KeyCode::Right | KeyCode::Tab => d.send = Some((pick + 1).min(last)),
+            KeyCode::Left => d.send = Some(pick.saturating_sub(1)),
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i <= last {
+                    d.send = Some(i);
+                }
+            }
+            KeyCode::Enter => {
+                let body = d.text.trim().to_string();
+                if body.is_empty() {
+                    self.error =
+                        Some("write something first: Shift-Tab goes back to the text".into());
+                    return;
+                }
+                let (label, after) = sends[pick].clone();
+                let act = Act::Comment(body, after);
+                let rx = send(&shown.details, shown.question.as_ref(), &act);
+                self.start(label, rx);
+            }
+            _ => {}
+        }
     }
 
     fn scroll_by(&mut self, by: isize) {
@@ -415,6 +669,7 @@ impl Overlay {
         let mut head: Vec<Line> = Vec::new();
         let mut text: Vec<Line> = Vec::new();
         let mut buttons: Vec<Line> = Vec::new();
+        let mut focus_row = 0;
         let section = |text: &mut Vec<Line>, title: &str| {
             if !text.is_empty() {
                 text.push(Line::default());
@@ -446,9 +701,24 @@ impl Overlay {
             State::Shown(s) | State::Working(s, ..) => {
                 head.extend(header(&s.details, width));
                 body(&mut text, s, width, section);
-                buttons = button_lines(&s.buttons, self.pick, width);
+                let (lines, focus) = if self.draft.open {
+                    self.draft.lines(&sends(&s.details), width)
+                } else {
+                    let lines = button_lines(&s.buttons, self.pick, width);
+                    let focus = self.pick.map_or(0, |p| button_row(&lines, p));
+                    (lines, focus)
+                };
+                buttons = lines;
+                focus_row = focus;
                 match (&self.state, self.pick) {
                     (State::Working(_, doing, _), _) => format!("{doing}…"),
+                    _ if self.draft.open && self.draft.send.is_none() => {
+                        "type · Enter new line · Tab to the send buttons · Ctrl-U clear · Esc back, the text stays"
+                            .into()
+                    }
+                    _ if self.draft.open => {
+                        "Enter send it · key or ←→ pick another · Shift-Tab back to the text".into()
+                    }
                     _ if s.buttons.is_empty() => {
                         "nothing to do here: o open on GitHub · ↑↓ PgUp PgDn scroll · Esc close"
                             .into()
@@ -486,11 +756,8 @@ impl Overlay {
         let shown: Vec<Line> = text.into_iter().skip(self.scroll).collect();
         f.render_widget(Paragraph::new(head), top);
         f.render_widget(Paragraph::new(shown), body_area);
-        // The picked button stays in view.
-        let skip = self
-            .pick
-            .map(|p| button_row(&buttons, p))
-            .map_or(0, |at| at.saturating_sub(options.height as usize / 2));
+        // The picked button, or the cursor, stays in view.
+        let skip = focus_row.saturating_sub(options.height as usize / 2);
         let buttons: Vec<Line> = buttons.into_iter().skip(skip).collect();
         f.render_widget(Paragraph::new(buttons), options);
         f.render_widget(Paragraph::new(Line::styled(hint, dim())), footer);
@@ -760,7 +1027,6 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::github::{Comment, PrDetails, SubIssue};
-    use ratatui::crossterm::event::KeyModifiers;
 
     const QUESTION: &str = "**Question:** Drop the field?\n- **A (recommended):** Yes, old clients break.\n\
                         - **B:** No, it stays.\n\n<details>\n<summary>Context</summary>\n\nNobody reads it.\n\n</details>";
@@ -899,7 +1165,112 @@ mod tests {
         let s = screen(&mut o);
         assert!(s.contains("The merge failed: conflicts."), "{s}");
         assert!(s.contains("What it needs"), "{s}");
-        assert_eq!(acts(&o), [Act::Resume(READY)]);
+        assert_eq!(acts(&o), [Act::Write, Act::Resume(READY)]);
+    }
+
+    fn typed(o: &mut Overlay, text: &str) {
+        for c in text.chars() {
+            let code = if c == '\n' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            };
+            press(o, code, Ok("x".into()));
+        }
+    }
+
+    /// Opens the editor of an overlay on a question.
+    fn writing() -> Overlay {
+        let mut o = overlay(QUESTION);
+        press(&mut o, KeyCode::Char('1'), Ok("x".into()));
+        press(&mut o, KeyCode::Enter, Ok("x".into()));
+        assert!(o.typing());
+        o
+    }
+
+    #[test]
+    fn writes_a_comment_with_any_key_and_sends_it_with_a_pick() {
+        let mut o = writing();
+        // Keys that act elsewhere are text here.
+        typed(&mut o, "quit? no, b.\nsecond line");
+        let s = screen(&mut o);
+        assert!(s.contains("Your comment"), "{s}");
+        assert!(
+            s.contains("│ quit? no, b.") && s.contains("│ second line▏"),
+            "{s}"
+        );
+        assert!(!s.contains("[ A ]"), "the answer buttons make way: {s}");
+        press(&mut o, KeyCode::Tab, Ok("x".into()));
+        let s = screen(&mut o);
+        for want in [
+            "[ 1 ] comment",
+            "[ 2 ] comment + block: add status:blocked",
+            "[ 3 ] comment + release: swap dispatch:needs-input for dispatch:ready",
+        ] {
+            assert!(s.contains(want), "{want} not in\n{s}");
+        }
+        press(&mut o, KeyCode::Char('2'), Ok("x".into()));
+        let (out, sent) = press(&mut o, KeyCode::Enter, Ok("blocked".into()));
+        assert_eq!(out, Outcome::Stay);
+        assert_eq!(
+            sent,
+            Some(Act::Comment(
+                "quit? no, b.\nsecond line".into(),
+                After::Block
+            ))
+        );
+        // Nothing more is typed or sent while it is on its way.
+        assert_eq!(press(&mut o, KeyCode::Enter, Ok("x".into())).1, None);
+        assert_eq!(o.poll(), Outcome::Done("blocked".into()));
+    }
+
+    #[test]
+    fn edits_at_the_cursor_and_keeps_the_text_when_closed() {
+        let mut o = writing();
+        typed(&mut o, "helo");
+        press(&mut o, KeyCode::Left, Ok("x".into()));
+        typed(&mut o, "l");
+        press(&mut o, KeyCode::End, Ok("x".into()));
+        press(&mut o, KeyCode::Backspace, Ok("x".into()));
+        typed(&mut o, "ö!");
+        press(&mut o, KeyCode::Esc, Ok("x".into()));
+        assert!(!o.typing());
+        assert!(screen(&mut o).contains("[ A ]"));
+        press(&mut o, KeyCode::Char('1'), Ok("x".into()));
+        press(&mut o, KeyCode::Enter, Ok("x".into()));
+        assert!(screen(&mut o).contains("│ hellö!▏"));
+        press(&mut o, KeyCode::Tab, Ok("x".into()));
+        let (_, sent) = press(&mut o, KeyCode::Enter, Ok("x".into()));
+        assert_eq!(sent, Some(Act::Comment("hellö!".into(), After::Nothing)));
+    }
+
+    #[test]
+    fn an_empty_comment_is_not_sent_and_a_failed_one_stays() {
+        let mut o = writing();
+        typed(&mut o, "  ");
+        press(&mut o, KeyCode::Tab, Ok("x".into()));
+        assert_eq!(press(&mut o, KeyCode::Enter, Ok("x".into())).1, None);
+        assert!(screen(&mut o).contains("write something first"));
+        press(&mut o, KeyCode::BackTab, Ok("x".into()));
+        typed(&mut o, "yes");
+        press(&mut o, KeyCode::Tab, Ok("x".into()));
+        press(&mut o, KeyCode::Char('3'), Ok("x".into()));
+        let (_, sent) = press(&mut o, KeyCode::Enter, Err(anyhow::anyhow!("HTTP 502")));
+        assert_eq!(sent, Some(Act::Comment("yes".into(), After::Release)));
+        o.poll();
+        let s = screen(&mut o);
+        assert!(s.contains("HTTP 502") && s.contains("│   yes"), "{s}");
+        assert!(o.typing());
+    }
+
+    #[test]
+    fn a_blocked_pr_is_neither_blocked_nor_released_again() {
+        let mut d = details(&[NEEDS_INPUT, STATUS_BLOCKED], None);
+        d.is_pr = true;
+        assert_eq!(
+            sends(&d).into_iter().map(|(_, a)| a).collect::<Vec<_>>(),
+            [After::Nothing]
+        );
     }
 
     #[test]
