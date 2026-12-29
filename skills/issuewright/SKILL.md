@@ -104,6 +104,7 @@ A blocker you keep for yourself (no `dispatch:*` label) is started by no one. Cl
 | `dispatch:needs-input` | a session, when it needs you; the latest comment says why |
 | `priority:P0` … `priority:P4` | you. Order within a group. A ready `P0` jumps the queue: it claims the next free slot before CI fixes and reviews |
 | `type:epic` | you, on epics |
+| `epic` | issuewright, on every open issue with sub-issues, to find them by label |
 | `status:blocked` | you, to hold back a ready issue without removing `dispatch:ready` |
 
 - An issue carries **one** `dispatch:*` label at a time. Swap it; don't add a second one.

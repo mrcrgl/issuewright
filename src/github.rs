@@ -1,7 +1,7 @@
 //! GitHub through the `gh` CLI: the issue snapshot (GraphQL), labels and
 //! comments.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -269,8 +269,8 @@ impl Gh {
       commits(last: 1) { nodes { commit { oid statusCheckRollup { state
         contexts(first: 100) { nodes {
           __typename
-          ... on CheckRun { name conclusion detailsUrl }
-          ... on StatusContext { context state targetUrl }
+          ... on CheckRun { id name status conclusion detailsUrl }
+          ... on StatusContext { id context state targetUrl }
         } }
       } } } }
     }
@@ -345,26 +345,35 @@ impl Gh {
         })
     }
 
-    /// Whether `login`'s latest review of the PR approves exactly `sha`.
-    pub fn approved_at(&self, pr: &IssueRef, login: &str, sha: &str) -> Result<bool> {
+    /// The login this token acts as.
+    pub fn login(&self) -> Result<String> {
+        let v = self.rest("user")?.context("GET /user found no user")?;
+        Ok(v["login"]
+            .as_str()
+            .context("GET /user returned no login")?
+            .to_string())
+    }
+
+    /// The PR's reviews, oldest first, for [`latest_verdict_approves`] and
+    /// [`latest_marker_approves`].
+    pub fn reviews(&self, pr: &IssueRef) -> Result<Vec<Value>> {
         let mut cmd = self.gh();
         cmd.args([
             "api",
             "--paginate",
             &format!("repos/{}/pulls/{}/reviews", pr.repo, pr.number),
             "--jq",
-            ".[] | {login: .user.login, state, commit_id}",
+            ".[] | {login: .user.login, state, commit_id, body}",
         ]);
         let (ok, out, err) = self.run(cmd, None)?;
         if !ok {
             bail!("reading the reviews of {pr}: {}", err.trim());
         }
-        let reviews: Vec<Value> = out
+        Ok(out
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(serde_json::from_str)
-            .collect::<Result<_, _>>()?;
-        Ok(latest_verdict_approves(&reviews, login, sha))
+            .collect::<Result<_, _>>()?)
     }
 
     /// Head commits of the merged PRs from `branch` in `repo`.
@@ -474,7 +483,67 @@ impl Gh {
                 bail!("creating label {name} in {repo}: {}", err.trim());
             }
         }
+        // Without --force: a repository's own `epic` label keeps its look.
+        let mut cmd = self.gh();
+        cmd.args([
+            "label",
+            "create",
+            EPIC,
+            "--repo",
+            repo,
+            "--color",
+            "5319e7",
+            "--description",
+            "Has sub-issues; set by issuewright",
+        ]);
+        let (ok, _, err) = self.run(cmd, None)?;
+        if !ok && !err.contains("already exists") {
+            bail!("creating label {EPIC} in {repo}: {}", err.trim());
+        }
         Ok(())
+    }
+
+    /// The open issues of `repos` that have sub-issues, whatever their
+    /// labels. Reads every open issue, 100 per query.
+    pub fn open_epics(&self, repos: &[String]) -> Result<Vec<IssueRef>> {
+        let query = r#"query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, after: $after, states: OPEN) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number subIssuesSummary { total } }
+    }
+  }
+}"#;
+        let mut out = Vec::new();
+        for repo in repos {
+            let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+            let mut after: Option<String> = None;
+            loop {
+                let vars = json!({ "owner": owner, "name": name, "after": after });
+                let (data, errors) = self.graphql(query, vars)?;
+                let issues = data
+                    .get("repository")
+                    .and_then(|r| r.get("issues"))
+                    .with_context(|| {
+                        format!("{repo}: no issues in response; errors: {errors:?}")
+                    })?;
+                out.extend(
+                    issues["nodes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|n| n["subIssuesSummary"]["total"].as_u64() > Some(0))
+                        .filter_map(|n| n["number"].as_u64())
+                        .map(|n| IssueRef::new(repo, n)),
+                );
+                let page = &issues["pageInfo"];
+                if page["hasNextPage"].as_bool() != Some(true) {
+                    break;
+                }
+                after = page["endCursor"].as_str().map(String::from);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -640,6 +709,48 @@ pub fn latest_verdict_approves(reviews: &[Value], login: &str, sha: &str) -> boo
         .is_some_and(|r| r["state"] == "APPROVED" && r["commit_id"] == sha)
 }
 
+const MARKER: &str = "<!-- issuewright-review: ";
+
+/// What a reviewer session without the review app decided, in its marker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+}
+
+/// The first line of a review comment that carries a verdict on `sha`, for
+/// reviewers without the review app. GitHub doesn't show it.
+pub fn review_marker(verdict: Verdict, sha: &str) -> String {
+    let v = match verdict {
+        Verdict::Approved => "approved",
+        Verdict::ChangesRequested => "changes-requested",
+    };
+    format!("{MARKER}{v} {sha} -->")
+}
+
+/// Whether `login`'s latest verdict approves `sha`, where a verdict is a
+/// review whose first line is a [`review_marker`], or a real change request.
+/// Only the first line counts, so a review can quote a marker. `reviews` is
+/// oldest first.
+pub fn latest_marker_approves(reviews: &[Value], login: &str, sha: &str) -> bool {
+    let first_line = |r: &Value| -> String {
+        let body = r["body"].as_str().unwrap_or_default();
+        body.lines().next().unwrap_or_default().trim().to_string()
+    };
+    reviews
+        .iter()
+        .rfind(|r| {
+            r["login"] == login
+                && r["state"] != "PENDING"
+                && (r["state"] == "CHANGES_REQUESTED" || first_line(r).starts_with(MARKER))
+        })
+        .is_some_and(|r| {
+            r["state"] != "CHANGES_REQUESTED"
+                && r["commit_id"] == sha
+                && first_line(r) == review_marker(Verdict::Approved, sha)
+        })
+}
+
 /// Picks the open PR from the issue's repository that targets its default
 /// branch out of `closedByPullRequestsReferences`.
 pub fn parse_open_pr(issue_node: &Value, repo: &str) -> Option<PullRequest> {
@@ -671,12 +782,22 @@ pub struct Checks {
     pub state: Option<String>,
     /// The failed checks, as `name: url`.
     pub failed: Vec<String>,
+    /// The node IDs of the failed checks. A re-run gets new ones, so they tell
+    /// a new failure from one already seen.
+    pub failed_ids: BTreeSet<String>,
+    /// Some check hasn't finished. The rollup can be red already.
+    pub running: bool,
 }
 
 pub fn parse_checks(commit: &Value) -> Option<Checks> {
     let head_sha = str_at(commit, &["oid"])?.to_string();
     let rollup = &commit["statusCheckRollup"];
-    let failed = nodes(rollup, "contexts")
+    let contexts = nodes(rollup, "contexts");
+    let running = contexts.iter().any(|c| match str_at(c, &["__typename"]) {
+        Some("CheckRun") => str_at(c, &["status"]).is_some_and(|s| s != "COMPLETED"),
+        _ => matches!(str_at(c, &["state"]), Some("PENDING" | "EXPECTED")),
+    });
+    let (failed, failed_ids) = contexts
         .iter()
         .filter_map(|c| {
             let (name, bad, url) = match str_at(c, &["__typename"]) {
@@ -701,17 +822,23 @@ pub fn parse_checks(commit: &Value) -> Option<Checks> {
                 ),
                 _ => return None,
             };
-            bad.then(|| format!("{name}: {}", url.unwrap_or("(no link)")))
+            bad.then(|| {
+                let shown = format!("{name}: {}", url.unwrap_or("(no link)"));
+                let id = str_at(c, &["id"]).map_or_else(|| shown.clone(), String::from);
+                (shown, id)
+            })
         })
-        .collect();
+        .unzip();
     Some(Checks {
         head_sha,
         state: str_at(rollup, &["state"]).map(String::from),
         failed,
+        failed_ids,
+        running,
     })
 }
 
-const BRIEF_FIELDS: &str = "title body state stateReason labels(first: 50) { nodes { name } } subIssuesSummary { total completed } blockedBy(first: 50) { nodes { number repository { nameWithOwner } } }";
+const BRIEF_FIELDS: &str = "title body state stateReason labels(first: 50) { nodes { name } } subIssuesSummary { total completed } parent { number repository { nameWithOwner } } blockedBy(first: 50) { nodes { number repository { nameWithOwner } } }";
 
 /// What issuewright needs to know about an issue outside the snapshot: a
 /// session's issue that left it, or an epic whose sub-issues may all be closed.
@@ -723,6 +850,7 @@ pub struct IssueBrief {
     pub labels: Vec<String>,
     pub sub_issues: u64,
     pub sub_issues_closed: u64,
+    pub parent: Option<IssueRef>,
     pub body: String,
     /// Its native blocked-by links, then the issues its `Dependencies /
     /// Blockers` section names, without duplicates.
@@ -764,6 +892,9 @@ fn parse_brief(r: &IssueRef, v: &Value) -> Option<IssueBrief> {
             .collect(),
         sub_issues: v["subIssuesSummary"]["total"].as_u64().unwrap_or(0),
         sub_issues_closed: v["subIssuesSummary"]["completed"].as_u64().unwrap_or(0),
+        parent: str_at(v, &["parent", "repository", "nameWithOwner"])
+            .zip(v["parent"]["number"].as_u64())
+            .map(|(repo, n)| IssueRef::new(repo, n)),
         body,
         blockers,
     })
@@ -1099,17 +1230,28 @@ mod tests {
         let commit = json!({
             "oid": "abc",
             "statusCheckRollup": { "state": "FAILURE", "contexts": { "nodes": [
-                { "__typename": "CheckRun", "name": "test", "conclusion": "SUCCESS", "detailsUrl": "u1" },
-                { "__typename": "CheckRun", "name": "lint", "conclusion": "FAILURE", "detailsUrl": "u2" },
-                { "__typename": "CheckRun", "name": "slow", "conclusion": "TIMED_OUT", "detailsUrl": null },
-                { "__typename": "StatusContext", "context": "ext", "state": "ERROR", "targetUrl": "u4" },
-                { "__typename": "CheckRun", "name": "skip", "conclusion": "SKIPPED", "detailsUrl": "u5" }
+                { "__typename": "CheckRun", "id": "c1", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "u1" },
+                { "__typename": "CheckRun", "id": "c2", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE", "detailsUrl": "u2" },
+                { "__typename": "CheckRun", "id": "c3", "name": "slow", "status": "COMPLETED", "conclusion": "TIMED_OUT", "detailsUrl": null },
+                { "__typename": "StatusContext", "id": "s4", "context": "ext", "state": "ERROR", "targetUrl": "u4" },
+                { "__typename": "CheckRun", "id": "c5", "name": "skip", "status": "COMPLETED", "conclusion": "SKIPPED", "detailsUrl": "u5" }
             ] } }
         });
         let c = parse_checks(&commit).unwrap();
         assert_eq!(c.head_sha, "abc");
         assert_eq!(c.state.as_deref(), Some("FAILURE"));
         assert_eq!(c.failed, ["lint: u2", "slow: (no link)", "ext: u4"]);
+        assert!(c.failed_ids.iter().eq(["c2", "c3", "s4"]));
+        assert!(!c.running);
+        // One check failed while another one still runs.
+        let mut busy = commit.clone();
+        busy["statusCheckRollup"]["contexts"]["nodes"][0] = json!({
+            "__typename": "CheckRun", "id": "c6", "name": "test", "status": "IN_PROGRESS",
+            "conclusion": null, "detailsUrl": "u6"
+        });
+        let busy = parse_checks(&busy).unwrap();
+        assert!(busy.running);
+        assert_eq!(busy.failed_ids, c.failed_ids);
         let none = parse_checks(&json!({ "oid": "def", "statusCheckRollup": null })).unwrap();
         assert_eq!((none.state, none.failed.len()), (None, 0));
     }
@@ -1185,6 +1327,21 @@ exit 0
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `ISSUEWRIGHT_LIVE_REPO=owner/name cargo test live_epics -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_epics() {
+        let repo = std::env::var("ISSUEWRIGHT_LIVE_REPO").expect("ISSUEWRIGHT_LIVE_REPO");
+        let gh = Gh::new(None).unwrap();
+        let refs = gh.open_epics(&[repo]).unwrap();
+        for b in gh.issue_briefs(&refs).unwrap().values() {
+            println!(
+                "{} {}/{} parent={:?} labels={:?}",
+                b.r, b.sub_issues_closed, b.sub_issues, b.parent, b.labels
+            );
+        }
     }
 
     /// Live check of the queries against GitHub: `ISSUEWRIGHT_LIVE_REPO=owner/name
@@ -1389,6 +1546,38 @@ exit 0
             "a"
         ));
         assert!(!latest_verdict_approves(&[], bot, "a"));
+    }
+
+    #[test]
+    fn a_marker_approves_only_its_commit_from_its_account() {
+        let r = |login: &str, state: &str, sha: &str, body: &str| json!({"login": login, "state": state, "commit_id": sha, "body": body});
+        let ok = review_marker(Verdict::Approved, "a");
+        let no = review_marker(Verdict::ChangesRequested, "a");
+        let approved = r("me", "COMMENTED", "a", &format!("{ok}\r\nLooks good"));
+        let yes = |rs: &[Value], sha: &str| latest_marker_approves(rs, "me", sha);
+
+        assert!(yes(std::slice::from_ref(&approved), "a"));
+        // No review, no marker, or not on the first line.
+        assert!(!yes(&[], "a"));
+        assert!(!yes(&[r("me", "COMMENTED", "a", "Looks good")], "a"));
+        let quoted = format!("The marker is\n{ok}");
+        assert!(!yes(&[r("me", "COMMENTED", "a", &quoted)], "a"));
+        // Another head commit, a marker naming another commit than the one
+        // it was posted on, or another account.
+        assert!(!yes(std::slice::from_ref(&approved), "b"));
+        assert!(!yes(&[r("me", "COMMENTED", "b", &ok)], "b"));
+        assert!(!yes(&[r("me", "COMMENTED", "b", &ok)], "a"));
+        assert!(!yes(&[r("someone", "COMMENTED", "a", &ok)], "a"));
+        // A later rejection wins, by marker or by a real change request.
+        let rejected = r("me", "COMMENTED", "a", &no);
+        assert!(!yes(&[approved.clone(), rejected.clone()], "a"));
+        assert!(yes(&[rejected, approved.clone()], "a"));
+        let real = r("me", "CHANGES_REQUESTED", "a", "No");
+        assert!(!yes(&[approved.clone(), real], "a"));
+        // A later plain comment, or someone else's rejection, doesn't.
+        let plain = r("me", "COMMENTED", "a", "A nit");
+        let theirs = r("someone", "COMMENTED", "a", &no);
+        assert!(yes(&[approved, plain, theirs], "a"));
     }
 
     #[test]
