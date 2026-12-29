@@ -701,6 +701,7 @@ mod tests {
     #[test]
     fn tokens_count_each_message_once_across_copies() {
         let root = std::env::temp_dir().join(format!("issuewright-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let (a, b) = (root.join("a"), root.join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
