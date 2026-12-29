@@ -54,6 +54,8 @@ issuewright watch                                          # live screen: sessio
 
 When issuewright claims an issue, it swaps `dispatch:ready` for `dispatch:running` and comments with the slot, branch and session name. To release an issue again after `dispatch:needs-input`, answer in the issue and set `dispatch:ready`. The next session reads the comments; if the branch was already pushed, it continues from that branch.
 
+issuewright also labels every open issue with sub-issues `epic` in the configured repositories, so you can find epics by label. It finds new ones within ten minutes, or at the next poll once a sub-issue carries a `dispatch:*` label. The label is only a marker. `type:epic` is yours: it keeps an issue from being implemented even before its sub-issues are linked.
+
 ## Scheduling
 
 Every `poll_interval_secs`, issuewright reads all open issues with a `dispatch:*` label in the configured repositories and orders them in five steps:
@@ -77,9 +79,10 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 - today's numbers from the log: sessions started, PRs handed to CI, CI failures, approvals, closed issues, and handbacks to you. Next to them is a sparkline of busy slots over the last day, one character per half hour;
 - **1 Sessions:** the running sessions, those waiting for your answer first, then the oldest. A session waiting for you shows "asks you" with how long, and when issuewright will move its question to GitHub. The free slots share one line at the end, so the running sessions always fit;
 - **2 Pipeline:** the work in flight, closest to merged first (`merging`, `approved`, `changes-requested`, `review`, `ci`, `running`), each with how long ago issuewright's log last said something about it, so what sits still stands out. `review (you)` marks a PR in a repository without `auto_merge`, which waits for you. The title counts each stage;
-- **3 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there). `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `frees N` counts the ready issues waiting on it;
+- **3 Needs you:** everything that won't move until you act, with what to do, the items that free the most ready issues first, then the oldest. `reply`: a session asks you in its window (`Enter` goes there). `answer`: an issue at `dispatch:needs-input`, with how long since it went to you. `review`: a green PR in a repository without `auto_merge`. `unblock`: the end of a stuck chain of blockers (see below). `close`: an epic whose sub-issues are all closed, when issuewright doesn't check it (`check_epics = false`, or its repository isn't configured). `frees N` counts the ready issues waiting on it;
+- **4 Epics:** the open issues with sub-issues, each with its progress (`3/12 sub-issues done`) and how many sub-issues are in flight or ready. An epic is red only when it, or something in it, is listed under **Needs you**; the line names what. Epics don't show up in the pipeline;
 - **Events:** the last lines of issuewright's log, in local time;
-- **4 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
+- **5 Stats**, a tab of its own: the two tables of [`issuewright stats`](#throughput-and-efficiency) for every day, what got done and how long it took, what it cost and what was left, with bars of sessions started, approvals and CI failures per day.
 
 `issuewright status --tree` prints the chains of blockers as trees. Each tree starts at the issue a chain ends at and lists the issues waiting on it, directly or through others. `+#12` names an issue's other open blockers, and "also held by" names other ends it waits on. The trees whose end won't move until you act come first; these ends are the `unblock` items of **Needs you**:
 
@@ -89,7 +92,8 @@ Sub-issues of one epic with no declared dependency between them may run in paral
 | closed as not planned | It never counts as done. Remove the dependency. |
 | can't be looked up | Wrong reference, or a repository the token can't read. |
 | `dispatch:needs-input` | Waits for your answer. |
-| `status:blocked`, or ready but skipped | Parked, or excluded by the scheduler (an epic, another `dispatch:*` label). |
+| `status:blocked`, or ready but skipped | Parked, or excluded by the scheduler (another `dispatch:*` label). |
+| epic | None of its open sub-issues is released or in flight: release or answer them. While one is, the epic moves on its own. |
 | deadlock | Ready issues that wait on each other, directly or through others. Remove one of the dependencies. |
 
 Below them are the trees whose end moves on its own: a session or GitHub works on it, or it's ready and starts at the next free slot. Then come the ready issues that nothing holds back. Plain `issuewright status` lists the stuck ends only.
@@ -98,8 +102,8 @@ Keys:
 
 | Key | What it does |
 |---|---|
-| `Tab`, `Shift+Tab`, `1`–`3` | Pick a pane. |
-| `4` | The Stats tab; `Esc`, `Tab` or `1`–`3` go back. |
+| `Tab`, `Shift+Tab`, `1`–`4` | Pick a pane. |
+| `5` | The Stats tab; `Esc`, `Tab` or `1`–`4` go back. |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` | Move the selection over the pane's issues. |
 | `Enter` | Switch your tmux client to the selected issue's session window. `watch` must run inside tmux. Come back with the tmux prefix and `L`. |
 | `o` | Open the issue or PR on GitHub. |
@@ -127,7 +131,7 @@ The summary adds p90s, the share of PRs with a red CI round, the share of implem
 
 ## Splitting and closing epics
 
-**Splitting.** A session that finds its issue too big for one PR doesn't start it. It proposes parts (each with a goal, acceptance criteria and its dependencies on earlier parts) and asks you. In unattended mode it writes the proposal as a comment and sets `dispatch:needs-input`. Once you confirm, it creates the parts as sub-issues of the issue, in order. Each part gets the issue's labels (priority, type, area, ...) except `dispatch:*` and `type:epic`, plus `dispatch:ready`. The session then removes `dispatch:running` from the issue. issuewright sees an issue with open sub-issues and no `dispatch:running`, closes the session's window at once, and from the next poll on schedules the parts like any epic's sub-issues. The original issue is now their parent and is never claimed itself.
+**Splitting.** A session that finds its issue too big for one PR doesn't start it. It proposes parts (each with a goal, acceptance criteria and its dependencies on earlier parts) and asks you. In unattended mode it writes the proposal as a comment and sets `dispatch:needs-input`. Once you confirm, it creates the parts as sub-issues of the issue, in order. Each part gets the issue's labels (priority, type, area, ...) except `dispatch:*`, `type:epic` and `epic`, plus `dispatch:ready`. The session then removes `dispatch:running` from the issue. issuewright sees an issue with open sub-issues and no `dispatch:running`, closes the session's window at once, and from the next poll on schedules the parts like any epic's sub-issues. The original issue is now their parent and is never claimed itself.
 
 **Closing an epic.** When all sub-issues of an epic are closed, issuewright starts an epic-check session `<repo>#<number>-epic` (with `check_epics`, on by default). It covers epics that issuewright scheduled sub-issues of, and epics carrying a `dispatch:*` label. The session runs on the current default branch and can't commit or push. It checks each acceptance criterion of the epic against the merged code, PRs and sub-issues, and ticks the met checkboxes in the epic's body.
 - All met: it comments the evidence and closes the epic.

@@ -474,7 +474,67 @@ impl Gh {
                 bail!("creating label {name} in {repo}: {}", err.trim());
             }
         }
+        // Without --force: a repository's own `epic` label keeps its look.
+        let mut cmd = self.gh();
+        cmd.args([
+            "label",
+            "create",
+            EPIC,
+            "--repo",
+            repo,
+            "--color",
+            "5319e7",
+            "--description",
+            "Has sub-issues; set by issuewright",
+        ]);
+        let (ok, _, err) = self.run(cmd, None)?;
+        if !ok && !err.contains("already exists") {
+            bail!("creating label {EPIC} in {repo}: {}", err.trim());
+        }
         Ok(())
+    }
+
+    /// The open issues of `repos` that have sub-issues, whatever their
+    /// labels. Reads every open issue, 100 per query.
+    pub fn open_epics(&self, repos: &[String]) -> Result<Vec<IssueRef>> {
+        let query = r#"query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, after: $after, states: OPEN) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number subIssuesSummary { total } }
+    }
+  }
+}"#;
+        let mut out = Vec::new();
+        for repo in repos {
+            let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+            let mut after: Option<String> = None;
+            loop {
+                let vars = json!({ "owner": owner, "name": name, "after": after });
+                let (data, errors) = self.graphql(query, vars)?;
+                let issues = data
+                    .get("repository")
+                    .and_then(|r| r.get("issues"))
+                    .with_context(|| {
+                        format!("{repo}: no issues in response; errors: {errors:?}")
+                    })?;
+                out.extend(
+                    issues["nodes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|n| n["subIssuesSummary"]["total"].as_u64() > Some(0))
+                        .filter_map(|n| n["number"].as_u64())
+                        .map(|n| IssueRef::new(repo, n)),
+                );
+                let page = &issues["pageInfo"];
+                if page["hasNextPage"].as_bool() != Some(true) {
+                    break;
+                }
+                after = page["endCursor"].as_str().map(String::from);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -711,7 +771,7 @@ pub fn parse_checks(commit: &Value) -> Option<Checks> {
     })
 }
 
-const BRIEF_FIELDS: &str = "title body state stateReason labels(first: 50) { nodes { name } } subIssuesSummary { total completed } blockedBy(first: 50) { nodes { number repository { nameWithOwner } } }";
+const BRIEF_FIELDS: &str = "title body state stateReason labels(first: 50) { nodes { name } } subIssuesSummary { total completed } parent { number repository { nameWithOwner } } blockedBy(first: 50) { nodes { number repository { nameWithOwner } } }";
 
 /// What issuewright needs to know about an issue outside the snapshot: a
 /// session's issue that left it, or an epic whose sub-issues may all be closed.
@@ -723,6 +783,7 @@ pub struct IssueBrief {
     pub labels: Vec<String>,
     pub sub_issues: u64,
     pub sub_issues_closed: u64,
+    pub parent: Option<IssueRef>,
     pub body: String,
     /// Its native blocked-by links, then the issues its `Dependencies /
     /// Blockers` section names, without duplicates.
@@ -764,6 +825,9 @@ fn parse_brief(r: &IssueRef, v: &Value) -> Option<IssueBrief> {
             .collect(),
         sub_issues: v["subIssuesSummary"]["total"].as_u64().unwrap_or(0),
         sub_issues_closed: v["subIssuesSummary"]["completed"].as_u64().unwrap_or(0),
+        parent: str_at(v, &["parent", "repository", "nameWithOwner"])
+            .zip(v["parent"]["number"].as_u64())
+            .map(|(repo, n)| IssueRef::new(repo, n)),
         body,
         blockers,
     })
@@ -1185,6 +1249,21 @@ exit 0
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `ISSUEWRIGHT_LIVE_REPO=owner/name cargo test live_epics -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_epics() {
+        let repo = std::env::var("ISSUEWRIGHT_LIVE_REPO").expect("ISSUEWRIGHT_LIVE_REPO");
+        let gh = Gh::new(None).unwrap();
+        let refs = gh.open_epics(&[repo]).unwrap();
+        for b in gh.issue_briefs(&refs).unwrap().values() {
+            println!(
+                "{} {}/{} parent={:?} labels={:?}",
+                b.r, b.sub_issues_closed, b.sub_issues, b.parent, b.labels
+            );
+        }
     }
 
     /// Live check of the queries against GitHub: `ISSUEWRIGHT_LIVE_REPO=owner/name

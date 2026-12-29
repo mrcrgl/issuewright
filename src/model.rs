@@ -34,6 +34,9 @@ pub const ALL_LABELS: [&str; 8] = [
 pub const STATUS_BLOCKED: &str = "status:blocked";
 /// Marks an epic even before (or without) native sub-issues.
 pub const TYPE_EPIC: &str = "type:epic";
+/// Set by issuewright on every open issue with sub-issues, to find epics by
+/// label.
+pub const EPIC: &str = "epic";
 pub const STATUS_IN_PROGRESS: &str = "status:in-progress";
 pub const STATUS_REVIEW: &str = "status:review";
 

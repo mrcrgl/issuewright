@@ -98,7 +98,8 @@ flowchart TD
     P5 --> P5a["Start epic checks for epics<br/>whose sub-issues are all closed"]
     P5a --> P6["Schedule dispatch:ready issues"]
     P6 --> P7["Comment once on unresolvable blockers<br/>and on type:epic issues without sub-issues"]
-    P7 --> P7a["Claim free slots in scheduled order"]
+    P7 --> P7e["Read the open epics' progress,<br/>label them epic"]
+    P7e --> P7a["Claim free slots in scheduled order"]
     P7a --> P8["Write status.json for issuewright status"]
     P8 --> P0
 ```
