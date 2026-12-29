@@ -15,3 +15,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # Its version is the MSRV, kept in step with rust-version in
+      # Cargo.toml, not a release to follow.
+      - dependency-name: dtolnay/rust-toolchain
