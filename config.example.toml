@@ -21,7 +21,8 @@ notify_command = "tmux display-message 'issuewright: {name} waits for input'"
 close_done_after_secs = 600
 # Interactive mode: a question left in the terminal this long moves to GitHub
 # (comment + dispatch:needs-input), freeing the slot; dispatch:ready resumes
-# the conversation. 0 waits forever.
+# the conversation. 0 waits forever. Covers every such question: sessions can't
+# open question dialogs (AskUserQuestion is always denied).
 question_timeout_secs = 900
 
 # An error that repeats for 3 polls raises an alarm: logged, shown in `issuewright watch`, and

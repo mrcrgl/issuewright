@@ -153,6 +153,43 @@ impl Gh {
         Ok(())
     }
 
+    /// The latest comment on an issue or pull request that waits at
+    /// `dispatch:needs-input`: the question, or why it was handed back.
+    pub fn pending_comment(&self, r: &IssueRef) -> Result<Comment> {
+        let (owner, name) = r.repo.split_once('/').context("repo is not owner/name")?;
+        let query = r#"query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issueOrPullRequest(number: $number) {
+      ... on Issue { state labels(first: 50) { nodes { name } } comments(last: 1) { nodes { ...said } } }
+      ... on PullRequest { state labels(first: 50) { nodes { name } } comments(last: 1) { nodes { ...said } } }
+    }
+  }
+}
+fragment said on IssueComment { id body createdAt author { login } }"#;
+        let vars = json!({ "owner": owner, "name": name, "number": r.number });
+        let (data, errors) = self.graphql(query, vars)?;
+        let v = &data["repository"]["issueOrPullRequest"];
+        if v.is_null() {
+            bail!("{r}: not found; errors: {errors:?}");
+        }
+        parse_pending_comment(v).with_context(|| r.to_string())
+    }
+
+    /// Answers the comment `to` and releases the issue: comments `body`, then
+    /// swaps `dispatch:needs-input` for `dispatch:ready`. Refuses when the
+    /// issue moved on since `to` was read.
+    pub fn answer(&self, r: &IssueRef, to: &str, body: &str) -> Result<()> {
+        if self.pending_comment(r)?.id != to {
+            bail!("{r} has a newer comment, so nothing was sent; open it again to read it");
+        }
+        self.comment(r, body)?;
+        // The answer first: a session claimed on the label reads it.
+        self.edit_labels(r, &[READY], &[NEEDS_INPUT])
+            .with_context(|| {
+                format!("the answer is on {r}, but swapping {NEEDS_INPUT} for {READY} failed; do that on GitHub")
+            })
+    }
+
     /// The open pull request in the issue's own repository that closes the
     /// issue and targets the default branch, if there is one.
     pub fn open_pr(&self, issue: &IssueRef) -> Result<Option<PullRequest>> {
@@ -611,6 +648,35 @@ fn issues_query() -> String {
   }}
 }}"#
     )
+}
+
+/// A comment on an issue or pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: Timestamp,
+}
+
+/// The latest comment of an issue or pull request node that waits for you.
+fn parse_pending_comment(v: &Value) -> Result<Comment> {
+    let waits = nodes(v, "labels").iter().any(|l| {
+        l["name"]
+            .as_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(NEEDS_INPUT))
+    });
+    if str_at(v, &["state"]) != Some("OPEN") || !waits {
+        bail!("no longer open at {NEEDS_INPUT}");
+    }
+    let c = nodes(v, "comments").pop().context("has no comment")?;
+    Ok(Comment {
+        id: str_at(&c, &["id"]).context("comment without id")?.into(),
+        // The author is null once the account is deleted.
+        author: str_at(&c, &["author", "login"]).unwrap_or("ghost").into(),
+        body: str_at(&c, &["body"]).unwrap_or_default().into(),
+        created_at: time_at(&c, "createdAt")?.context("comment without createdAt")?,
+    })
 }
 
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
@@ -1358,6 +1424,58 @@ exit 0
         let mut gh = Gh::with_token("t".into());
         gh.bin = bin.display().to_string();
         gh
+    }
+
+    /// A stub `gh` that logs its arguments and answers GraphQL with an issue
+    /// at `label` whose latest comment is `c1`.
+    fn stub_waiting(dir: &std::path::Path, label: &str) -> Gh {
+        let gh = stub_gh(dir, false);
+        let issue = json!({ "data": { "repository": { "issueOrPullRequest": {
+            "state": "OPEN",
+            "labels": { "nodes": [{ "name": label }] },
+            "comments": { "nodes": [{ "id": "c1", "body": "hi", "createdAt": "2026-12-01T10:00:00Z", "author": null }] },
+        } } } });
+        let script = format!(
+            "#!/bin/sh\ncat > /dev/null\necho \"$*\" >> '{}'\ncase \"$*\" in *graphql*) echo '{issue}';; esac\n",
+            dir.join("calls").display()
+        );
+        std::fs::write(dir.join("gh"), script).unwrap();
+        gh
+    }
+
+    #[test]
+    fn an_answer_is_posted_before_the_issue_is_released() {
+        let root = std::env::temp_dir().join(format!("issuewright-answer-{}", std::process::id()));
+        let r = IssueRef::new("o/r", 7);
+
+        let ok = root.join("ok");
+        let gh = stub_waiting(&ok, NEEDS_INPUT);
+        assert_eq!(gh.pending_comment(&r).unwrap().author, "ghost");
+        std::fs::remove_file(ok.join("calls")).unwrap();
+        gh.answer(&r, "c1", "**A:** yes").unwrap();
+        assert_eq!(
+            calls(&ok),
+            [
+                "api graphql --input -",
+                "api -X POST repos/o/r/issues/7/comments --input -",
+                "api -X POST repos/o/r/issues/7/labels --input -",
+                "api -X DELETE repos/o/r/issues/7/labels/dispatch:needs-input",
+            ]
+        );
+
+        // A newer comment, or an issue released meanwhile: nothing is sent.
+        let newer = root.join("newer");
+        assert!(
+            stub_waiting(&newer, NEEDS_INPUT)
+                .answer(&r, "c0", "x")
+                .is_err()
+        );
+        let gone = root.join("gone");
+        assert!(stub_waiting(&gone, READY).answer(&r, "c1", "x").is_err());
+        for dir in [newer, gone] {
+            assert_eq!(calls(&dir), ["api graphql --input -"]);
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     fn calls(dir: &std::path::Path) -> Vec<String> {
