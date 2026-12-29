@@ -11,11 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::github::IssueBrief;
 use crate::model::*;
-use crate::scheduler::{Plan, Policy, Verdict, blocker_done};
+use crate::scheduler::{Plan, Policy, Standing, Verdict, blocker_done, judge};
 
 type Key = (String, u64);
+/// What an issue waits on: another issue, or a stage that issue has yet to
+/// reach.
+type Id = (Key, Option<Stage>);
 /// The waiting issues right below `of` that `seen` doesn't have yet.
-type Children<'a> = dyn Fn(&BTreeSet<Key>, &BTreeSet<Key>) -> Vec<Key> + 'a;
+type Children<'a> = dyn Fn(&BTreeSet<Id>, &BTreeSet<Id>) -> Vec<Id> + 'a;
 
 /// One issue in the graph: a `dispatch:*` issue, or a blocker of one.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +35,10 @@ pub struct Node {
     /// Known for `dispatch:*` issues only; empty for the others.
     #[serde(default)]
     pub blockers: Vec<IssueRef>,
+    /// Those of its blockers that are done but haven't reached the stage this
+    /// issue waits for.
+    #[serde(default)]
+    pub unreached: Vec<Unreached>,
     /// Why issuewright couldn't look this blocker up.
     #[serde(default)]
     pub unresolved: Option<String>,
@@ -41,6 +48,15 @@ pub struct Node {
     /// Its progress, when it is an epic.
     #[serde(default)]
     pub progress: Option<Progress>,
+}
+
+/// A done blocker that hasn't reached a stage yet.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Unreached {
+    pub issue: IssueRef,
+    pub title: String,
+    pub stage: Stage,
+    pub state: StageState,
 }
 
 /// How far an epic is.
@@ -166,6 +182,7 @@ pub fn build(snap: &Snapshot, policy: &Policy, epics: &[EpicNode]) -> Vec<Node> 
         done: blocker_done(s, policy),
         epic: parent.get(&s.r.key()).map(|p| (*p).clone()),
         blockers: vec![],
+        unreached: vec![],
         unresolved: None,
         lacks_design: false,
         progress: progress.get(&s.r.key()).copied(),
@@ -179,6 +196,9 @@ pub fn build(snap: &Snapshot, policy: &Policy, epics: &[EpicNode]) -> Vec<Node> 
         // the issue waits on.
         n.blockers
             .extend(i.parent.clone().filter(|_| i.lacks_design));
+        if i.status.has_label(READY) {
+            n.unreached = unreached(i, snap, policy);
+        }
         out.insert(i.r().key(), n);
     }
     for p in &snap.prs {
@@ -198,6 +218,7 @@ pub fn build(snap: &Snapshot, policy: &Policy, epics: &[EpicNode]) -> Vec<Node> 
             done: false,
             epic: None,
             blockers: vec![],
+            unreached: vec![],
             unresolved: Some(why.to_string()),
             lacks_design: false,
             progress: None,
@@ -215,6 +236,22 @@ pub fn build(snap: &Snapshot, policy: &Policy, epics: &[EpicNode]) -> Vec<Node> 
         }
     }
     out.into_values().collect()
+}
+
+fn unreached(i: &Issue, snap: &Snapshot, policy: &Policy) -> Vec<Unreached> {
+    let mut out = Vec::new();
+    for d in i.dependencies() {
+        if let Standing::Unreached(stages) = judge(&d, snap, policy) {
+            let title = snap.status(&d.r).map(|s| s.title.clone());
+            out.extend(stages.into_iter().map(|(stage, state)| Unreached {
+                issue: d.r.clone(),
+                title: title.clone().unwrap_or_default(),
+                stage,
+                state,
+            }));
+        }
+    }
+    out
 }
 
 /// Where a chain of blockers ends.
@@ -239,6 +276,10 @@ pub enum End {
     Unresolvable(String),
     /// An epic without a design issue, which its sub-issues wait for.
     NoDesign,
+    /// Merged, but not in a release or not deployed yet.
+    Rollout(Stage, StageState),
+    /// Whether it's released or deployed can't be determined.
+    Undetermined(Stage, StageState),
     /// Ready issues that wait on each other.
     Cycle(Vec<IssueRef>),
 }
@@ -247,7 +288,7 @@ impl End {
     /// Moves on without you.
     pub fn flows(&self) -> bool {
         match self {
-            End::Moving(_) | End::Queued(_) => true,
+            End::Moving(_) | End::Queued(_) | End::Rollout(..) => true,
             End::Epic(p) => p.moving,
             _ => false,
         }
@@ -259,9 +300,15 @@ impl End {
             End::Moving(_) => "●",
             End::Epic(p) if p.moving => "●",
             End::Queued(_) => "◌",
+            End::Rollout(..) => "◔",
             End::NeedsInput => "?",
             End::Parked | End::Skipped(_) | End::Epic(_) => "‖",
-            End::Unowned | End::Dead | End::Unresolvable(_) | End::NoDesign | End::Cycle(_) => "✖",
+            End::Unowned
+            | End::Dead
+            | End::Unresolvable(_)
+            | End::Undetermined(..)
+            | End::NoDesign
+            | End::Cycle(_) => "✖",
         }
     }
 
@@ -287,6 +334,7 @@ impl End {
             End::Dead => "closed as not planned: never counts as done".into(),
             End::Unresolvable(w) => format!("can't be looked up ({w})"),
             End::NoDesign => format!("epic without a design: needs a {TYPE_DESIGN} sub-issue"),
+            End::Rollout(stage, state) | End::Undetermined(stage, state) => state.describe(*stage),
             End::Cycle(m) => format!(
                 "deadlock: {} wait on each other",
                 m.iter().map(IssueRef::short).collect::<Vec<_>>().join(", ")
@@ -331,27 +379,43 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
         .map(|e| (e.issue.key(), &e.verdict))
         .collect();
 
-    // Edges from a waiting issue to its open blockers.
-    let edges: BTreeMap<Key, Vec<Key>> = nodes
+    let stages: BTreeMap<Id, &Unreached> = nodes
+        .iter()
+        .flat_map(|n| &n.unreached)
+        .map(|u| ((u.issue.key(), Some(u.stage)), u))
+        .collect();
+    let named = |id: &Id| -> (IssueRef, String) {
+        match stages.get(id) {
+            Some(u) => (u.issue.clone(), u.title.clone()),
+            None => (by_key[&id.0].issue.clone(), by_key[&id.0].title.clone()),
+        }
+    };
+
+    // Edges from a waiting issue to its open blockers, and to the stages the
+    // done ones haven't reached.
+    let edges: BTreeMap<Id, Vec<Id>> = nodes
         .iter()
         .map(|n| {
-            let open: Vec<Key> = n
+            let open: Vec<Id> = n
                 .blockers
                 .iter()
                 .map(IssueRef::key)
                 .filter(|k| by_key.get(k).is_some_and(|b| !b.done))
+                .map(|k| (k, None))
+                .chain(n.unreached.iter().map(|u| (u.issue.key(), Some(u.stage))))
                 .collect();
             let out = if n.waits(!open.is_empty()) {
                 open
             } else {
                 vec![]
             };
-            (n.issue.key(), out)
+            ((n.issue.key(), None), out)
         })
+        .chain(stages.keys().map(|id| (id.clone(), vec![])))
         .collect();
-    let reach = |from: &Key| -> BTreeSet<Key> {
+    let reach = |from: &Id| -> BTreeSet<Id> {
         let mut seen = BTreeSet::new();
-        let mut todo: Vec<&Key> = edges[from].iter().collect();
+        let mut todo: Vec<&Id> = edges[from].iter().collect();
         while let Some(k) = todo.pop() {
             if seen.insert(k.clone()) {
                 todo.extend(edges[k].iter());
@@ -359,11 +423,10 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
         }
         seen
     };
-    let reaches: BTreeMap<Key, BTreeSet<Key>> =
-        edges.keys().map(|k| (k.clone(), reach(k))).collect();
+    let reaches: BTreeMap<Id, BTreeSet<Id>> = edges.keys().map(|k| (k.clone(), reach(k))).collect();
 
     // The end a node stands for: its cycle's lowest member, or itself.
-    let cycle_of = |k: &Key| -> Option<Vec<Key>> {
+    let cycle_of = |k: &Id| -> Option<Vec<Id>> {
         reaches[k].contains(k).then(|| {
             reaches[k]
                 .iter()
@@ -372,7 +435,7 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
                 .collect()
         })
     };
-    let end_id = |k: &Key| -> Option<Key> {
+    let end_id = |k: &Id| -> Option<Id> {
         match cycle_of(k) {
             Some(members) => members.into_iter().next(),
             None if edges[k].is_empty() => Some(k.clone()),
@@ -381,7 +444,7 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
     };
 
     // The ends each waiting issue waits on.
-    let mut ends_of: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
+    let mut ends_of: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
     for (k, e) in &edges {
         if e.is_empty() {
             continue;
@@ -389,48 +452,53 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
         let ends = reaches[k].iter().filter_map(end_id).collect();
         ends_of.insert(k.clone(), ends);
     }
-    let all_ends: BTreeSet<Key> = ends_of.values().flatten().cloned().collect();
+    let all_ends: BTreeSet<Id> = ends_of.values().flatten().cloned().collect();
 
     let mut out: Vec<Stall> = all_ends
         .into_iter()
         .map(|id| {
-            let members: BTreeSet<Key> = cycle_of(&id)
+            let members: BTreeSet<Id> = cycle_of(&id)
                 .map(|m| m.into_iter().collect())
                 .unwrap_or_else(|| [id.clone()].into());
-            let node = by_key[&id];
-            let end = if members.len() > 1 || edges[&id].contains(&id) {
-                End::Cycle(members.iter().map(|k| by_key[k].issue.clone()).collect())
+            let (at, title) = named(&id);
+            let end = if let Some(u) = stages.get(&id) {
+                match u.state {
+                    StageState::Unknown(_) => End::Undetermined(u.stage, u.state.clone()),
+                    _ => End::Rollout(u.stage, u.state.clone()),
+                }
+            } else if members.len() > 1 || edges[&id].contains(&id) {
+                End::Cycle(members.iter().map(|k| named(k).0).collect())
             } else {
-                classify(node, verdict.get(&id).copied())
+                classify(by_key[&id.0], verdict.get(&id.0).copied())
             };
-            let dependents: BTreeSet<Key> = ends_of
+            let dependents: BTreeSet<Id> = ends_of
                 .iter()
                 .filter(|(k, ends)| ends.contains(&id) && !members.contains(*k))
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut tree = Vec::new();
             let mut seen = members.clone();
-            let line = |k: &Key, under: &BTreeSet<Key>| {
-                let n = by_key[k];
+            let line = |k: &Id, under: &BTreeSet<Id>| {
+                let (issue, title) = named(k);
                 let with = edges[k]
                     .iter()
                     .filter(|b| !under.contains(*b))
-                    .map(|b| by_key[b].issue.clone())
+                    .map(|b| named(b).0)
                     .collect();
                 let also = ends_of[k]
                     .iter()
                     .filter(|e| **e != id)
-                    .map(|e| by_key[e].issue.clone())
+                    .map(|e| named(e).0)
                     .collect();
                 Line {
                     guide: String::new(),
-                    issue: n.issue.clone(),
-                    title: n.title.clone(),
+                    issue,
+                    title,
                     with,
                     also,
                 }
             };
-            let children = |of: &BTreeSet<Key>, seen: &BTreeSet<Key>| -> Vec<Key> {
+            let children = |of: &BTreeSet<Id>, seen: &BTreeSet<Id>| -> Vec<Id> {
                 dependents
                     .iter()
                     .filter(|w| !seen.contains(*w) && edges[*w].iter().any(|b| of.contains(b)))
@@ -440,22 +508,22 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
             // Depth-first, each issue once, under the first blocker that
             // leads to it.
             fn walk(
-                at: Vec<Key>,
-                under: &BTreeSet<Key>,
+                at: Vec<Id>,
+                under: &BTreeSet<Id>,
                 prefix: &str,
-                seen: &mut BTreeSet<Key>,
+                seen: &mut BTreeSet<Id>,
                 tree: &mut Vec<Line>,
                 children: &Children,
-                line: &dyn Fn(&Key, &BTreeSet<Key>) -> Line,
+                line: &dyn Fn(&Id, &BTreeSet<Id>) -> Line,
             ) {
-                let at: Vec<Key> = at.into_iter().filter(|k| seen.insert(k.clone())).collect();
+                let at: Vec<Id> = at.into_iter().filter(|k| seen.insert(k.clone())).collect();
                 for (i, k) in at.iter().enumerate() {
                     let last = i + 1 == at.len();
                     tree.push(Line {
                         guide: format!("{prefix}{}", if last { "└─ " } else { "├─ " }),
                         ..line(k, under)
                     });
-                    let here: BTreeSet<Key> = [k.clone()].into();
+                    let here: BTreeSet<Id> = [k.clone()].into();
                     let next = children(&here, seen);
                     let deeper = format!("{prefix}{}", if last { "   " } else { "│  " });
                     walk(next, &here, &deeper, seen, tree, children, line);
@@ -464,8 +532,8 @@ pub fn analyze(nodes: &[Node], plan: &Plan) -> Vec<Stall> {
             let first = children(&members, &seen);
             walk(first, &members, "", &mut seen, &mut tree, &children, &line);
             Stall {
-                at: node.issue.clone(),
-                title: node.title.clone(),
+                at,
+                title,
                 end,
                 held: dependents.len(),
                 tree,
@@ -549,7 +617,7 @@ pub fn waits(nodes: &[Node], r: &IssueRef) -> bool {
     nodes
         .iter()
         .find(|n| n.issue.key() == r.key())
-        .is_some_and(|n| n.waits(n.blockers.iter().any(open)))
+        .is_some_and(|n| n.waits(!n.unreached.is_empty() || n.blockers.iter().any(open)))
 }
 
 fn classify(n: &Node, verdict: Option<&Verdict>) -> End {
@@ -603,6 +671,7 @@ mod tests {
                 .iter()
                 .map(|b| IssueRef::new("acme/app", *b))
                 .collect(),
+            unreached: vec![],
             unresolved: None,
             lacks_design: false,
             progress: None,
@@ -765,6 +834,56 @@ mod tests {
         assert!(s[0].end.flows());
     }
 
+    #[test]
+    fn a_stage_not_reached_is_an_end_of_its_own() {
+        let lagging = StageState::NotDeployed {
+            lacking: 1,
+            running: 3,
+        };
+        let mut blocker = sub(1, 0, REVIEW, &[]).status;
+        blocker.state = IssueState::ClosedCompleted;
+        blocker.title = "drop the column".into();
+        let mut deployed = sub(2, 0, READY, &[1]);
+        deployed.body_blockers =
+            crate::body::dependencies("## Blockers\n- #1 (deployed)", "acme/app");
+        let mut snap = Snapshot {
+            // #3 needs #1 only done; #4 waits behind #2.
+            issues: vec![deployed, sub(3, 0, READY, &[1]), sub(4, 0, READY, &[2])],
+            ..Snapshot::default()
+        };
+        snap.others.insert(blocker.r.key(), blocker.clone());
+        let key = (blocker.r.key(), Stage::Deployed);
+        let look = |snap: &Snapshot| {
+            let g = build(snap, &Policy::default(), &[]);
+            assert!(!waits(&g, &IssueRef::new("acme/app", 3)));
+            analyze(&g, &Plan::default())
+        };
+
+        snap.stages.insert(key.clone(), lagging.clone());
+        let s = look(&snap);
+        assert_eq!(s.len(), 1);
+        assert_eq!((s[0].at.number, s[0].held), (1, 2));
+        assert_eq!(s[0].title, "drop the column");
+        assert_eq!(nums(&s[0]), [2, 4]);
+        assert_eq!(s[0].end, End::Rollout(Stage::Deployed, lagging));
+        assert!(s[0].end.flows());
+        assert_eq!(
+            s[0].end.describe(),
+            "merged, waiting for the deployment: 1 of 3 running commits lack it"
+        );
+
+        let unknown = StageState::Unknown("printed no commit".into());
+        snap.stages.insert(key.clone(), unknown.clone());
+        let s = look(&snap);
+        assert_eq!(s[0].end, End::Undetermined(Stage::Deployed, unknown));
+        assert!(!s[0].end.flows());
+
+        snap.stages.insert(key, StageState::Reached);
+        let s = look(&snap);
+        assert_eq!((s[0].at.number, &s[0].end), (2, &End::Queued(None)));
+        assert_eq!(nums(&s[0]), [4]);
+    }
+
     fn brief(number: u64, total: u64, closed: u64, parent: Option<u64>) -> IssueBrief {
         IssueBrief {
             r: IssueRef::new("acme/app", number),
@@ -789,6 +908,7 @@ mod tests {
                 created_at: jiff::Timestamp::now(),
                 closed_at: None,
                 merged_pr: None,
+                merges: vec![],
             },
             parent: Some(IssueRef::new("acme/app", epic)),
             sub_issue_count: 0,

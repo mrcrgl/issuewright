@@ -79,10 +79,16 @@ issuewright orders work by dependencies, and only by the ones it can see.
   - A section whose first line is "None" (or "n/a", "No blockers") declares no blockers, and references after that line are context only.
   - The heading may be `## Dependencies / Blockers`, `## Dependencies`, `## Blockers` or `## Blocked by`, at any heading level.
   - Write `#123` for the same repository and `owner/repo#123` or the full URL for another one.
+  - When merged isn't enough, put a marker directly after the reference: `- #123 (released)` waits until a published GitHub Release contains the blocker's merge commit, `- owner/repo#123 (deployed)` until everything that runs contains it. Other text in parentheses has no effect.
 - a native GitHub "blocked by" link, which needs `gh` or the GitHub UI:
   `gh api -X POST repos/<owner>/<repo>/issues/<n>/dependencies/blocked_by -F issue_id=$(gh api repos/<o>/<r>/issues/<blocker> --jq .id)`
 
 Declare a dependency only when an issue builds on the other's result: its code, API or behaviour. Touching the same files is **not** a dependency. Issues without a dependency run in parallel, and the later one rebases.
+
+**Released or deployed.** Use a marker for work a session can do only after a rollout, such as dropping a column the version in production still reads, or using an API whose server isn't out yet. Label the issue `dispatch:ready` right away instead of parking it with "needs a release with #123"; it starts by itself.
+- `(deployed)` needs a `deployed_command` on the blocker's repository in issuewright's configuration, which prints the commits that run now. Without one, or when it fails, the issue waits and `issuewright status` says why.
+- The blocker must have been closed by a merged PR in its own repository; otherwise there is no commit to look for.
+- The markers prove only which code was released or runs, not that a feature works, or that migrations, configuration and manual steps were applied. A check that needs a person on a live system stays yours.
 
 Blockers name **issues, never PRs**. issuewright judges a blocker by its state as an issue and by the PRs that close it. It doesn't reliably see a PR listed as a blocker as done, even after the PR merged, and a stacked or superseded PR never is. To wait for a PR, name the issue that PR closes.
 
@@ -136,6 +142,6 @@ Always leave the reason in a comment. The next session, and the next supervisor,
 - [ ] One PR's worth, or split into sub-issues linked to an epic.
 - [ ] Epic: labeled `type:epic`, with a `type:design` sub-issue.
 - [ ] No production steps for the session; yours are noted for you.
-- [ ] `Dependencies / Blockers` section: real blockers as issues, or "None."
+- [ ] `Dependencies / Blockers` section: real blockers as issues, with `(released)` or `(deployed)` where merged isn't enough, or "None."
 - [ ] Labels: priority set, other labels kept, one `dispatch:*` label.
 - [ ] Public repository: no private names, hosts or customers.

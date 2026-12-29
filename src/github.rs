@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
-use crate::body::dependency_refs;
+use crate::body::dependencies;
 use crate::config::MergeMethod;
 use crate::model::*;
 
@@ -355,6 +355,33 @@ fragment said on IssueComment { id body createdAt author { login } }"#;
         bail!("gh api {path}: {}", err.trim())
     }
 
+    /// The published releases of `repo`, neither drafts nor pre-releases,
+    /// newest first: those among its 100 newest, and its latest.
+    pub fn releases(&self, repo: &str) -> Result<Vec<Release>> {
+        let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+        let query = r#"query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    releases(first: 100, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { ...R } }
+    latestRelease { ...R }
+  }
+}
+fragment R on Release { tagName isDraft isPrerelease tagCommit { oid committedDate } }"#;
+        let vars = json!({ "owner": owner, "name": name });
+        let (data, errors) = self.graphql(query, vars)?;
+        let r = data
+            .get("repository")
+            .filter(|r| !r.is_null())
+            .with_context(|| format!("{repo}: not found; errors: {errors:?}"))?;
+        Ok(parse_releases(r))
+    }
+
+    /// Whether commit `head` of `repo` contains `base`: is it or descends
+    /// from it. `None` when GitHub doesn't know one of them there.
+    pub fn contains(&self, repo: &str, base: &str, head: &str) -> Result<Option<bool>> {
+        let v = self.rest(&format!("repos/{repo}/compare/{base}...{head}?per_page=1"))?;
+        Ok(v.map(|v| matches!(v["status"].as_str(), Some("ahead" | "identical"))))
+    }
+
     /// What decides whether `gh pr merge --auto` waits for anything in `repo`.
     pub fn merge_gates(&self, repo: &str) -> Result<MergeGates> {
         let r = self
@@ -600,7 +627,7 @@ const STATUS_FIELDS: &str = r#"
   repository { nameWithOwner }
   labels(first: 50) { nodes { name } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) {
-    nodes { number merged baseRefName repository { nameWithOwner } baseRepository { defaultBranchRef { name } } }
+    nodes { number merged baseRefName mergeCommit { oid committedDate } repository { nameWithOwner } baseRepository { defaultBranchRef { name } } }
   }
 "#;
 
@@ -665,6 +692,15 @@ fn time_at(v: &Value, key: &str) -> Result<Option<Timestamp>> {
         None => Ok(None),
         Some(s) => Ok(Some(s.parse()?)),
     }
+}
+
+/// The commit under `key` (`oid committedDate`).
+fn commit_at(v: &Value, key: &str) -> Option<Commit> {
+    let c = v.get(key)?;
+    Some(Commit {
+        oid: str_at(c, &["oid"])?.to_string(),
+        committed_at: time_at(c, "committedDate").ok()??,
+    })
 }
 
 fn nodes(v: &Value, key: &str) -> Vec<Value> {
@@ -911,6 +947,33 @@ pub fn parse_checks(commit: &Value) -> Option<Checks> {
 
 const BRIEF_FIELDS: &str = "title body state stateReason labels(first: 50) { nodes { name } } subIssuesSummary { total completed } parent { number repository { nameWithOwner } } blockedBy(first: 50) { nodes { number repository { nameWithOwner } } }";
 
+/// A published release: its tag and the commit that points to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub commit: Commit,
+}
+
+fn parse_releases(repo: &Value) -> Vec<Release> {
+    let mut out: Vec<Release> = Vec::new();
+    let latest = repo.get("latestRelease").cloned();
+    for r in nodes(repo, "releases").iter().chain(&latest) {
+        let published =
+            r["isDraft"].as_bool() == Some(false) && r["isPrerelease"].as_bool() == Some(false);
+        if published
+            && let Some(tag) = str_at(r, &["tagName"])
+            && let Some(commit) = commit_at(r, "tagCommit")
+            && !out.iter().any(|x| x.tag == tag)
+        {
+            out.push(Release {
+                tag: tag.to_string(),
+                commit,
+            });
+        }
+    }
+    out
+}
+
 /// What issuewright needs to know about an issue outside the snapshot: a
 /// session's issue that left it, or an epic whose sub-issues may all be closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -925,7 +988,7 @@ pub struct IssueBrief {
     pub body: String,
     /// Its native blocked-by links, then the issues its `Dependencies /
     /// Blockers` section names, without duplicates.
-    pub blockers: Vec<IssueRef>,
+    pub blockers: Vec<Dependency>,
 }
 
 impl IssueBrief {
@@ -939,20 +1002,15 @@ impl IssueBrief {
 
 fn parse_brief(r: &IssueRef, v: &Value) -> Option<IssueBrief> {
     let body = str_at(v, &["body"]).unwrap_or_default().to_string();
-    let mut blockers: Vec<IssueRef> = Vec::new();
     let native = nodes(v, "blockedBy").into_iter().filter_map(|b| {
         let repo = str_at(&b, &["repository", "nameWithOwner"])?;
-        Some(IssueRef::new(repo, b.get("number")?.as_u64()?))
+        Some(IssueRef::new(repo, b.get("number")?.as_u64()?).into())
     });
-    for b in native
-        .collect::<Vec<_>>()
-        .into_iter()
-        .chain(dependency_refs(&body, &r.repo))
-    {
-        if b.key() != r.key() && !blockers.iter().any(|x| x.key() == b.key()) {
-            blockers.push(b);
-        }
-    }
+    let blockers = merge_dependencies(
+        native
+            .chain(dependencies(&body, &r.repo))
+            .filter(|d| d.r.key() != r.key()),
+    );
     Some(IssueBrief {
         r: r.clone(),
         title: str_at(v, &["title"]).unwrap_or_default().to_string(),
@@ -994,20 +1052,22 @@ pub fn parse_status(v: &Value) -> Result<IssueStatus> {
         .iter()
         .filter_map(|l| l.get("name").and_then(Value::as_str).map(String::from))
         .collect();
-    let merged_pr = nodes(v, "closedByPullRequestsReferences")
+    let merges: Vec<Merge> = nodes(v, "closedByPullRequestsReferences")
         .iter()
-        .find_map(|pr| {
+        .filter_map(|pr| {
             let merged = pr.get("merged").and_then(Value::as_bool) == Some(true);
             let base = str_at(pr, &["baseRefName"])?;
             let default = str_at(pr, &["baseRepository", "defaultBranchRef", "name"])?;
             let pr_repo = str_at(pr, &["repository", "nameWithOwner"])?;
-            (merged && base == default).then(|| {
-                IssueRef::new(
+            (merged && base == default).then(|| Merge {
+                pr: IssueRef::new(
                     pr_repo,
                     pr.get("number").and_then(Value::as_u64).unwrap_or(0),
-                )
+                ),
+                commit: commit_at(pr, "mergeCommit"),
             })
-        });
+        })
+        .collect();
     Ok(IssueStatus {
         r: IssueRef::new(repo, number),
         title: str_at(v, &["title"]).unwrap_or_default().to_string(),
@@ -1015,7 +1075,8 @@ pub fn parse_status(v: &Value) -> Result<IssueStatus> {
         labels,
         created_at: time_at(v, "createdAt")?.context("issue without createdAt")?,
         closed_at: time_at(v, "closedAt")?,
-        merged_pr,
+        merged_pr: merges.first().map(|m| m.pr.clone()),
+        merges,
     })
 }
 
@@ -1046,7 +1107,7 @@ pub fn absorb_issue_node(snap: &mut Snapshot, v: &Value) -> Result<()> {
         native.push(IssueRef::new(repo, number));
     }
     let body = str_at(v, &["body"]).unwrap_or_default();
-    let body_blockers = dependency_refs(body, &status.r.repo);
+    let body_blockers = dependencies(body, &status.r.repo);
     let summary = |k: &str| v["subIssuesSummary"][k].as_u64().unwrap_or(0);
     snap.issues.push(Issue {
         status,
@@ -1166,6 +1227,7 @@ pub fn parse_labeled_pr(v: &Value, repo: &str) -> Result<LabeledPr> {
             created_at: time_at(v, "createdAt")?.context("no createdAt")?,
             closed_at: None,
             merged_pr: None,
+            merges: vec![],
         },
         pr: PullRequest {
             r,
@@ -1219,19 +1281,26 @@ fn fetch_sub_issues(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
 fn resolve_blockers(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
     let mut wanted: BTreeMap<(String, u64), IssueRef> = BTreeMap::new();
     for i in &snap.issues {
-        for b in i.native_blockers.iter().chain(&i.body_blockers) {
+        let body = i.body_blockers.iter().map(|d| &d.r);
+        for b in i.native_blockers.iter().chain(body) {
             if snap.status(b).is_none() {
                 wanted.insert(b.key(), b.clone());
             }
         }
     }
     let wanted: Vec<IssueRef> = wanted.into_values().collect();
+    fetch_statuses(gh, &wanted, snap)
+}
+
+/// Adds the status of each of `wanted`, issues or pull requests, to
+/// `snap.others`, or to `snap.unresolved` why it has none.
+pub fn fetch_statuses(gh: &Gh, wanted: &[IssueRef], snap: &mut Snapshot) -> Result<()> {
     for chunk in wanted.chunks(20) {
         let mut q = String::from("query {\n");
         for (i, r) in chunk.iter().enumerate() {
             let (owner, name) = r.repo.split_once('/').unwrap_or(("", &r.repo));
             q.push_str(&format!(
-                "  b{i}: repository(owner: {owner:?}, name: {name:?}) {{ issueOrPullRequest(number: {n}) {{\n    __typename\n    ... on Issue {{ {STATUS_FIELDS} }}\n    ... on PullRequest {{ number title state merged createdAt closedAt baseRefName repository {{ nameWithOwner }} baseRepository {{ defaultBranchRef {{ name }} }} }}\n  }} }}\n",
+                "  b{i}: repository(owner: {owner:?}, name: {name:?}) {{ issueOrPullRequest(number: {n}) {{\n    __typename\n    ... on Issue {{ {STATUS_FIELDS} }}\n    ... on PullRequest {{ number title state merged createdAt closedAt baseRefName mergeCommit {{ oid committedDate }} repository {{ nameWithOwner }} baseRepository {{ defaultBranchRef {{ name }} }} }}\n  }} }}\n",
                 n = r.number
             ));
         }
@@ -1290,6 +1359,13 @@ fn parse_pull_request(v: &Value) -> Result<IssueStatus> {
         created_at: time_at(v, "createdAt")?.context("PR without createdAt")?,
         closed_at: time_at(v, "closedAt")?,
         merged_pr: merged_into_default.then(|| IssueRef::new(repo, number)),
+        merges: merged_into_default
+            .then(|| Merge {
+                pr: IssueRef::new(repo, number),
+                commit: commit_at(v, "mergeCommit"),
+            })
+            .into_iter()
+            .collect(),
     })
 }
 
@@ -1489,7 +1565,7 @@ exit 0
                     .collect::<Vec<_>>(),
                 i.body_blockers
                     .iter()
-                    .map(|b| b.to_string())
+                    .map(|b| b.r.to_string())
                     .collect::<Vec<_>>(),
                 i.status.merged_pr.as_ref().map(|p| p.to_string()),
             );
@@ -1533,6 +1609,46 @@ exit 0
             parse_status(&v).unwrap().merged_pr,
             Some(IssueRef::new("acme/app", 6))
         );
+    }
+
+    #[test]
+    fn every_merged_pr_brings_its_commit() {
+        let mut v = status_json("acme/app", 1, "CLOSED", Some("COMPLETED"), &[]);
+        let pr = |n: u64, commit: Value| {
+            json!({ "number": n, "merged": true, "baseRefName": "main", "mergeCommit": commit,
+                    "repository": {"nameWithOwner": "acme/app"},
+                    "baseRepository": {"defaultBranchRef": {"name": "main"}} })
+        };
+        v["closedByPullRequestsReferences"]["nodes"] = json!([
+            pr(
+                5,
+                json!({"oid": "aa", "committedDate": "2026-11-02T10:00:00Z"})
+            ),
+            pr(6, Value::Null)
+        ]);
+        let s = parse_status(&v).unwrap();
+        assert_eq!(s.merged_pr, Some(IssueRef::new("acme/app", 5)));
+        assert_eq!(s.merges.len(), 2);
+        assert_eq!(s.merges[0].commit.as_ref().unwrap().oid, "aa");
+        assert_eq!(s.merges[1].commit, None);
+    }
+
+    #[test]
+    fn drafts_and_pre_releases_are_no_releases() {
+        let r = |tag: &str, draft: bool, pre: bool| {
+            json!({ "tagName": tag, "isDraft": draft, "isPrerelease": pre,
+                    "tagCommit": {"oid": tag, "committedDate": "2026-11-02T10:00:00Z"} })
+        };
+        let v = json!({
+            "releases": { "nodes": [r("v3-rc", false, true), r("v3", true, false), r("v2", false, false)] },
+            "latestRelease": r("v2", false, false),
+        });
+        let tags = |v| -> Vec<String> { parse_releases(v).into_iter().map(|r| r.tag).collect() };
+        assert_eq!(tags(&v), ["v2"]);
+        let v = json!({ "releases": { "nodes": [] }, "latestRelease": r("v1", false, false) });
+        assert_eq!(tags(&v), ["v1"]);
+        let v = json!({ "releases": { "nodes": [] }, "latestRelease": null });
+        assert!(tags(&v).is_empty());
     }
 
     #[test]
@@ -1730,7 +1846,7 @@ exit 0
         let i = &snap.issues[0];
         assert_eq!(i.parent, Some(IssueRef::new("acme/mono", 1)));
         assert_eq!(i.native_blockers, [IssueRef::new("acme/mono", 2)]);
-        assert_eq!(i.body_blockers, [IssueRef::new("acme/mono", 3)]);
+        assert_eq!(i.body_blockers, [IssueRef::new("acme/mono", 3).into()]);
         assert_eq!((i.sub_issue_count, i.sub_issues_completed), (3, 1));
         let b = parse_brief(
             i.r(),
@@ -1762,7 +1878,10 @@ exit 0
         .unwrap();
         assert_eq!(
             b.blockers,
-            [IssueRef::new("acme/mono", 2), IssueRef::new("acme/mono", 3)]
+            [
+                IssueRef::new("acme/mono", 2).into(),
+                IssueRef::new("acme/mono", 3).into()
+            ]
         );
         assert!(b.body.starts_with("### Dependencies"));
     }

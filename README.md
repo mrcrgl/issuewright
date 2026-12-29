@@ -63,7 +63,7 @@ issuewright also labels every open issue with sub-issues `epic` in the configure
 Every `poll_interval_secs`, issuewright reads all open issues with a `dispatch:*` label in the configured repositories and orders them in five steps:
 
 1. **Candidates.** Open `dispatch:ready` issues. Issues labeled `status:blocked` are skipped, and so are epics (issues with sub-issues, or labeled `type:epic`); only an epic's sub-issues are scheduled. Sub-issues count only when linked as GitHub sub-issues, not when the epic merely lists them. For a released `type:epic` issue without sub-issues, issuewright comments once with how to fix it.
-2. **Dependencies.** An issue is runnable only when every blocker is done. Blockers come from GitHub's native "blocked by" relations (cross-repository included) and from issue references under a `Dependencies / Blockers` heading in the issue body. References elsewhere in the body don't count, but every reference in that section does, including ones mentioned only as background. The exception is a section that opens with "None" (or "n/a", "No blockers", "Keine"): it declares no blockers, and the references after it are context. A blocker is done when it is closed as completed, or (with `blocker_done = "merged_or_closed"`, the default) when a PR that *closes* it has merged into its default branch. A PR that only mentions it (`Part of #…`) doesn't count. A blocker that can't be resolved, such as an unreadable repository or a missing issue, keeps the dependent waiting, and issuewright comments on the dependent once.
+2. **Dependencies.** An issue is runnable only when every blocker is done. Blockers come from GitHub's native "blocked by" relations (cross-repository included) and from issue references under a `Dependencies / Blockers` heading in the issue body. References elsewhere in the body don't count, but every reference in that section does, including ones mentioned only as background. The exception is a section that opens with "None" (or "n/a", "No blockers", "Keine"): it declares no blockers, and the references after it are context. A blocker is done when it is closed as completed, or (with `blocker_done = "merged_or_closed"`, the default) when a PR that *closes* it has merged into its default branch. A PR that only mentions it (`Part of #…`) doesn't count. A blocker that can't be resolved, such as an unreadable repository or a missing issue, keeps the dependent waiting, and issuewright comments on the dependent once. A reference marked `(released)` or `(deployed)` waits for more than the merge, see [Waiting for a release or a deployment](#waiting-for-a-release-or-a-deployment).
    The epic's design is a blocker too: see [Designing an epic](#designing-an-epic).
 3. **Started epics first.** An epic counts as started once one of its sub-issues is closed, has a merged PR, carries `dispatch:running`/`review`/`needs-input`, or `status:in-progress`/`status:review`. Runnable sub-issues of started epics go before everything else. Started epics are ordered by the epic's priority, then by start time: the earliest close among its sub-issues or issuewright's first claim; GitHub doesn't say when a person started one, so the epic's creation time stands in. With `max_started_epics = N`, no sub-issue of an unstarted epic starts while N started epics still have open sub-issues.
 4. **Order inside a group.** The epic's sub-issue order, then priority (`priority:P0`…`P4`, or the legacy `P0`…`P4`), then age. One thing goes before the sub-issue order and age, though not before priority: how many ready issues wait on an issue, directly or through others. The issue that frees the most work comes first, so a blocker with a long chain behind it starts before an unrelated issue of the same priority. The queue shows the count as `unlocks N`.
@@ -72,6 +72,42 @@ Every `poll_interval_secs`, issuewright reads all open issues with a `dispatch:*
 Sub-issues of one epic with no declared dependency between them may run in parallel. Declare a dependency when one builds on the other's result, not merely because both touch the same files. A sub-issue never waits on its own parent, even if its dependencies section names it: the parent closes only after its sub-issues.
 
 `issuewright run --dry-run` and `issuewright status` print every issue with the reason it is waiting, for example `waiting on app#12 (open, no merged PR)`, `epic app#40 not started, max_started_epics (1) reached`, `no free slot in app` or `6 PRs wait for CI, max_in_ci (6) reached`.
+
+### Waiting for a release or a deployment
+
+Some work needs more than a merged blocker: dropping a database column has to wait until no running version reads it. A marker right after the reference in the `Dependencies / Blockers` section says so, in any capitalization:
+
+```markdown
+## Dependencies / Blockers
+
+- #123 (released)
+- example/backend#456 (deployed)
+```
+
+Label the issue `dispatch:ready` right away; it starts by itself once that is true. The marker works after a full URL too, and applies even if the same issue is also a native "blocked by" link. Any other text in parentheses means nothing to issuewright.
+
+The blocker first has to be done as usual. Then issuewright takes the merge commits of the PRs that closed it on the default branch, and checks that they are contained in (an ancestor of, or equal to):
+
+- **`(released)`**: the tag of a published GitHub Release of the blocker's repository, neither a draft nor a pre-release. issuewright looks at the 100 newest releases and the latest one.
+- **`(deployed)`**: every commit the `deployed_command` of the blocker's repository prints. After a rollback, the blocker holds back issues that haven't started yet again; running sessions are left alone.
+
+`deployed_command` is a shell command on the `[[repo]]` that prints the full SHA of each commit that runs now, one per line. Blank lines and duplicates don't matter. For services that export their commit as a Prometheus metric with a `git_sha` label:
+
+```toml
+[[repo]]
+name = "example/backend"
+deployed_command = '''
+curl -fsS -G http://prometheus.example.com/api/v1/query --data-urlencode 'query=count by (git_sha) (build_info)' | jq -er '.data.result[].metric.git_sha'
+'''
+```
+
+A process that isn't scraped is missing from that output, so a careful command also checks that every expected process is there, and fails if not. In a pipe, only the last command's exit code counts.
+
+issuewright runs the command itself, with its own environment and outside any sandbox, at most once per poll, and only while a `dispatch:ready` issue (or an epic due for its check) waits on a merged `(deployed)` blocker of that repository. It gets 30 seconds; the commands of several repositories run side by side.
+
+If in doubt, a blocker counts as not deployed: no command, a failure, a timeout, no output, a line that isn't a full SHA, or a commit GitHub doesn't know. The same goes for a blocker closed without a merged PR, or by a PR in another repository: there is no commit to look for. `issuewright status` gives the reason and lists it as stuck, and **Needs you** shows it. Plain waiting for a release or a deployment isn't listed there; `watch` shows it at the end of **Work**, as `to release` or `to deploy`.
+
+What the markers don't prove: that the feature works, or that migrations, configuration changes and manual steps were applied. They only say which code was released or runs.
 
 ### Watching issuewright
 
@@ -102,6 +138,7 @@ The icons of **Work**, in the list's order:
 | `●` | A session implements it. |
 | `·` | Its session is done, and its window about to close. |
 | `○` | Ready, waiting for pickup: it starts at the next free slot. |
+| `◔` | Merged, but ready issues wait until it is [released or deployed](#waiting-for-a-release-or-a-deployment). |
 
 Within a phase, the oldest comes first. The time is how long ago the session started or asked you; without a running session, how long ago issuewright's log last said something about the issue, so what sits still stands out.
 
@@ -112,12 +149,13 @@ Within a phase, the oldest comes first. The time is how long ago the session sta
 | open without a `dispatch:*` label | Nothing will start it: label it `dispatch:ready`, or drop the dependency. |
 | closed as not planned | It never counts as done. Remove the dependency. |
 | can't be looked up | Wrong reference, or a repository the token can't read. |
+| can't tell whether it is released or deployed | The reason follows, such as a failing `deployed_command` or a blocker closed without a merged PR. Fix it, or remove the marker. |
 | `dispatch:needs-input` | Waits for your answer. |
 | `status:blocked`, or ready but skipped | Parked, or excluded by the scheduler (another `dispatch:*` label). |
 | epic | None of its open sub-issues is released or in flight: release or answer them. While one is, the epic moves on its own. |
 | deadlock | Ready issues that wait on each other, directly or through others. Remove one of the dependencies. |
 
-Below them are the trees whose end moves on its own: a session or GitHub works on it, or it's ready and starts at the next free slot. Then come the ready issues that nothing holds back. Plain `issuewright status` lists the stuck ends only.
+Below them are the trees whose end moves on its own: a session or GitHub works on it, it's ready and starts at the next free slot, or it's merged and waits for a release or the deployment. Then come the ready issues that nothing holds back. Plain `issuewright status` lists the stuck ends only.
 
 Keys:
 
@@ -434,6 +472,7 @@ The built-in prompt is [`src/prompt.md`](src/prompt.md). Replace it with `prompt
 - build and test only what the change affects;
 - push with a plain `git push`, open a PR with `Closes #N`, comment, set `dispatch:ci` and exit without waiting for CI; when issuewright resumes it with failed checks, fix them (up to three rounds) and set `dispatch:ci` again;
 - if it finds an undeclared dependency that is an open issue already, push its work so far, record that issue as a blocker (GitHub's blocked-by link), comment why, and set `dispatch:ready` again: issuewright starts nothing for the issue until the blocker is done, and the next session continues on the branch;
+- if it needs another issue's change released or deployed first, add that issue with its marker to its own issue's `Dependencies / Blockers` section, comment why, and set `dispatch:ready` again (see [Waiting for a release or a deployment](#waiting-for-a-release-or-a-deployment)), but only for work a session can do afterwards;
 - if the dependency has no issue yet, create one and wait for it in the same way;
 - if a decision can't be undone and the issue leaves it open, or a step needs production, comment on the issue and set `dispatch:needs-input` (see [Questions](#questions)).
 

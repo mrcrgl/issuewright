@@ -1,7 +1,7 @@
 //! A snapshot of the issues issuewright looks at. Built from GitHub by `github.rs`,
 //! consumed by the pure scheduler in `scheduler.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use jiff::Timestamp;
@@ -97,6 +97,103 @@ pub struct IssueStatus {
     /// A merged pull request that closes this issue and targets its
     /// repository's default branch.
     pub merged_pr: Option<IssueRef>,
+    /// Every such pull request, with its merge commit.
+    #[serde(default)]
+    pub merges: Vec<Merge>,
+}
+
+/// A merged pull request and the commit it left on the default branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Merge {
+    pub pr: IssueRef,
+    /// `None` when GitHub names none.
+    pub commit: Option<Commit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Commit {
+    pub oid: String,
+    pub committed_at: Timestamp,
+}
+
+/// What a blocker has to reach beyond being done: the marker after its
+/// reference, `(released)` or `(deployed)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// A published release of its repository contains it.
+    Released,
+    /// Every commit its repository's `deployed_command` reports contains it.
+    Deployed,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Stage::Released => "released",
+            Stage::Deployed => "deployed",
+        }
+    }
+}
+
+/// Whether a done blocker reached a [`Stage`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageState {
+    Reached,
+    /// No published release contains it.
+    NotReleased,
+    /// `lacking` of the `running` commits don't contain it.
+    NotDeployed {
+        lacking: usize,
+        running: usize,
+    },
+    /// Can't be determined, with the reason. Counts as not reached.
+    Unknown(String),
+}
+
+impl StageState {
+    pub fn describe(&self, stage: Stage) -> String {
+        match self {
+            StageState::Reached => stage.name().into(),
+            StageState::NotReleased => "merged, waiting for a release".into(),
+            StageState::NotDeployed { lacking, running } => format!(
+                "merged, waiting for the deployment: {lacking} of {running} running commits lack it"
+            ),
+            StageState::Unknown(why) => {
+                format!("can't tell whether it is {}: {why}", stage.name())
+            }
+        }
+    }
+}
+
+/// A blocker as an issue declares it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dependency {
+    pub r: IssueRef,
+    /// What it has to reach, besides being done.
+    pub stages: BTreeSet<Stage>,
+}
+
+impl From<IssueRef> for Dependency {
+    fn from(r: IssueRef) -> Self {
+        Self {
+            r,
+            stages: BTreeSet::new(),
+        }
+    }
+}
+
+/// Each blocker once, in order, with the stages of all its mentions.
+pub fn merge_dependencies(all: impl IntoIterator<Item = Dependency>) -> Vec<Dependency> {
+    let mut out: Vec<Dependency> = Vec::new();
+    for d in all {
+        match out.iter_mut().find(|o| o.r.key() == d.r.key()) {
+            Some(o) => o.stages.extend(d.stages),
+            None => out.push(d),
+        }
+    }
+    out
 }
 
 impl IssueStatus {
@@ -139,7 +236,7 @@ pub struct Issue {
     /// GitHub's native "blocked by" relations.
     pub native_blockers: Vec<IssueRef>,
     /// References under the `Dependencies / Blockers` heading of the body.
-    pub body_blockers: Vec<IssueRef>,
+    pub body_blockers: Vec<Dependency>,
     /// Its epic needs a design first and has no `type:design` sub-issue
     /// (see `design::require`).
     #[serde(default)]
@@ -155,18 +252,19 @@ impl Issue {
     /// nor its parent counts: a parent closes only after its sub-issues, so a
     /// sub-issue waiting on it would wait forever. Bodies mention the parent
     /// for context ("None beyond #575's landed slices").
-    pub fn blockers(&self) -> Vec<IssueRef> {
-        let mut out: Vec<IssueRef> = Vec::new();
+    pub fn dependencies(&self) -> Vec<Dependency> {
         let parent = self.parent.as_ref().map(IssueRef::key);
-        for b in self.native_blockers.iter().chain(&self.body_blockers) {
-            if b.key() != self.r().key()
-                && Some(b.key()) != parent
-                && !out.iter().any(|o| o.key() == b.key())
-            {
-                out.push(b.clone());
-            }
-        }
-        out
+        let native = self.native_blockers.iter().cloned().map(Dependency::from);
+        merge_dependencies(
+            native
+                .chain(self.body_blockers.iter().cloned())
+                .filter(|d| d.r.key() != self.r().key() && Some(d.r.key()) != parent),
+        )
+    }
+
+    /// The issues of [`Self::dependencies`].
+    pub fn blockers(&self) -> Vec<IssueRef> {
+        self.dependencies().into_iter().map(|d| d.r).collect()
     }
 }
 
@@ -210,6 +308,10 @@ pub struct Snapshot {
     pub others: BTreeMap<(String, u64), IssueStatus>,
     /// Blockers that couldn't be resolved, with the reason.
     pub unresolved: BTreeMap<(String, u64), String>,
+    /// How far the done blockers with a marker are, looked up by
+    /// `rollout::Rollouts`.
+    #[serde(default)]
+    pub stages: BTreeMap<((String, u64), Stage), StageState>,
     /// Open pull requests labeled `dispatch:review` or `dispatch:approved`.
     #[serde(default)]
     pub prs: Vec<LabeledPr>,

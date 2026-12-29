@@ -850,6 +850,8 @@ enum Phase {
     Done,
     /// Ready with nothing in its way: starts at the next free slot.
     Ready,
+    /// Merged, and ready issues wait to see it released or deployed.
+    Rollout,
 }
 
 impl Phase {
@@ -869,6 +871,7 @@ impl Phase {
             Phase::Running => ("●", "running", s.cyan()),
             Phase::Done => ("·", "done", s.green()),
             Phase::Ready => ("○", "ready", dim()),
+            Phase::Rollout => ("◔", "to roll out", s.blue()),
         }
     }
 }
@@ -882,6 +885,9 @@ struct Item {
     slots: Vec<usize>,
     since: Option<Timestamp>,
     window: Option<String>,
+    /// What a rollout still lacks, shown before the title.
+    note: Option<String>,
+    title: String,
 }
 
 /// The phase the issue's `dispatch:*` label stands for, if it is in flight.
@@ -967,6 +973,8 @@ fn work_items(cfg: &Config, v: &View) -> Vec<Item> {
             slots: ls.iter().map(|l| l.slot).collect(),
             since,
             window: l.tmux_window.clone(),
+            note: None,
+            title: title_of(v, &l.issue),
         });
     }
     let without_slot = |issue: &IssueRef, phase, since| Item {
@@ -975,6 +983,8 @@ fn work_items(cfg: &Config, v: &View) -> Vec<Item> {
         slots: vec![],
         since,
         window: None,
+        note: None,
+        title: title_of(v, issue),
     };
     for n in &v.status.graph {
         let key = n.issue.key();
@@ -995,7 +1005,28 @@ fn work_items(cfg: &Config, v: &View) -> Vec<Item> {
             out.push(without_slot(&e.issue, Phase::Ready, None));
         }
     }
+    for s in &v.stalls {
+        if let End::Rollout(stage, state) = &s.end {
+            out.push(Item {
+                note: Some(rollout_note(*stage, state, s.held)),
+                title: s.title.clone(),
+                ..without_slot(&s.at, Phase::Rollout, None)
+            });
+        }
+    }
     out
+}
+
+/// What a merged blocker still waits for, short enough for half a screen.
+fn rollout_note(stage: Stage, state: &StageState, held: usize) -> String {
+    let what = match (stage, state) {
+        (Stage::Released, _) => "to release".to_string(),
+        (Stage::Deployed, StageState::NotDeployed { lacking, running }) => {
+            format!("to deploy, {lacking} of {running} lack it")
+        }
+        (Stage::Deployed, _) => "to deploy".to_string(),
+    };
+    format!("{what}, holds {held}")
 }
 
 /// The icons in use, with their meaning and how many issues have each.
@@ -1016,7 +1047,7 @@ fn legend(work: &[Item]) -> Vec<Span<'static>> {
 
 /// One line per issue: icon, slot, issue, age, title. The slots set aside
 /// because preparing them failed, and the free ones in one line, come before
-/// the issues that wait for a slot.
+/// the issues that wait for a slot and the rollouts others wait for.
 fn work_rows(cfg: &Config, v: &View, work: &[Item]) -> Rows {
     let mut out = Rows::default();
     if v.status.graph.is_empty() && !v.status.plan.entries.is_empty() {
@@ -1047,7 +1078,11 @@ fn work_rows(cfg: &Config, v: &View, work: &[Item]) -> Rows {
                 Style::new().bold(),
             ),
             Span::styled(format!("{since:>6}  "), dim()),
-            Span::raw(title_of(v, &i.issue)),
+            Span::styled(
+                i.note.iter().map(|n| format!("{n}  ")).collect::<String>(),
+                Style::new().blue(),
+            ),
+            Span::raw(i.title.clone()),
         ]);
         let target = Target {
             issue: i.issue.clone(),
@@ -1055,8 +1090,8 @@ fn work_rows(cfg: &Config, v: &View, work: &[Item]) -> Rows {
         };
         (line, Some(target))
     };
-    let (ready, busy): (Vec<&Item>, Vec<&Item>) =
-        work.iter().partition(|i| i.phase == Phase::Ready);
+    let (later, busy): (Vec<&Item>, Vec<&Item>) =
+        work.iter().partition(|i| i.phase >= Phase::Ready);
     for i in busy {
         let (line, target) = row(i);
         out.push(line, target);
@@ -1080,7 +1115,7 @@ fn work_rows(cfg: &Config, v: &View, work: &[Item]) -> Rows {
     if let Some(line) = free_slots(cfg, v) {
         out.push(line, None);
     }
-    for i in ready {
+    for i in later {
         let (line, target) = row(i);
         out.push(line, target);
     }
@@ -1158,7 +1193,7 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
     let frees = |r: &IssueRef| {
         v.stalls
             .iter()
-            .find(|s| s.at.key() == r.key())
+            .find(|s| s.at.key() == r.key() && !matches!(s.end, End::Rollout(..)))
             .map_or(0, |s| s.held)
     };
     for l in &v.locks {
@@ -1237,11 +1272,12 @@ fn asks(cfg: &Config, v: &View) -> Vec<Ask> {
                 format!("can't be looked up ({w}): fix the reference in {held}")
             }
             End::NoDesign => "epic without a design: add a type:design sub-issue".into(),
+            End::Undetermined(..) => format!("{}; holds {held}", s.end.describe()),
             End::Cycle(m) => format!(
                 "deadlock: {} wait on each other; drop one dependency",
                 v.names(m, &s.at)
             ),
-            End::NeedsInput | End::Moving(_) | End::Queued(_) => continue,
+            End::NeedsInput | End::Moving(_) | End::Queued(_) | End::Rollout(..) => continue,
         };
         out.push(Ask {
             tag: "unblock",
@@ -2024,6 +2060,7 @@ hint: a continuation line
             done: false,
             epic: epic.map(|e| IssueRef::new("o/a", e)),
             blockers: blockers.iter().map(|b| IssueRef::new("o/a", *b)).collect(),
+            unreached: vec![],
             unresolved: None,
             lacks_design: false,
             progress: None,
@@ -2106,6 +2143,48 @@ hint: a continuation line
         };
         assert_eq!(tags(status("")), [("unblock", 1)]);
         assert_eq!(tags(status(NEEDS_INPUT)), [("answer", 11)]);
+    }
+
+    #[test]
+    fn a_rollout_is_yours_only_when_it_cant_be_determined() {
+        let cfg = config("");
+        let status = |state: StageState| {
+            let mut waiting = node(2, READY, None, &[]);
+            waiting.unreached = vec![graph::Unreached {
+                issue: IssueRef::new("o/a", 1),
+                title: "t1".into(),
+                stage: Stage::Released,
+                state,
+            }];
+            view(Status {
+                graph: vec![waiting],
+                ..Status::default()
+            })
+        };
+        let v = status(StageState::NotReleased);
+        assert!(asks(&cfg, &v).is_empty());
+        let rows = |v: &View| text(&work_rows(&cfg, v, &work_items(&cfg, v)));
+        let t = rows(&v);
+        assert!(t.last().unwrap().starts_with("◔"), "{t:?}");
+        assert!(
+            t.last().unwrap().ends_with("to release, holds 1  t1"),
+            "{t:?}"
+        );
+
+        let v = status(StageState::Unknown("HTTP 502".into()));
+        let a = asks(&cfg, &v);
+        assert_eq!((a[0].tag, a[0].issue.number, a[0].frees), ("unblock", 1, 1));
+        assert!(a[0].what.contains("HTTP 502"), "{}", a[0].what);
+        assert!(!rows(&v).iter().any(|l| l.contains("◔")));
+
+        let lagging = StageState::NotDeployed {
+            lacking: 1,
+            running: 3,
+        };
+        assert_eq!(
+            rollout_note(Stage::Deployed, &lagging, 2),
+            "to deploy, 1 of 3 lack it, holds 2"
+        );
     }
 
     #[test]

@@ -96,7 +96,7 @@ At start, issuewright warns about each `auto_merge` repository without the revie
 ```mermaid
 flowchart TD
     P0(["Poll"]) --> P0a["Check slots set aside as unhealthy,<br/>if due: 1, 2, 4, 8, then every 10 min;<br/>one that works is used again"]
-    P0a --> P1["Snapshot: open issues with a dispatch:* label,<br/>their epics' sub-issues, blocker statuses<br/>(about 3 GraphQL points)"]
+    P0a --> P1["Snapshot: open issues with a dispatch:* label,<br/>their epics' sub-issues, blocker statuses<br/>(about 3 GraphQL points);<br/>releases and deployed_command, if a<br/>ready issue waits for them"]
     P1 --> P2["Close finished windows<br/>issue closed or split: at once<br/>end label reached: after close_done_after_secs"]
     P2 --> P3["Free slots of ended sessions"]
     P3 --> P3a{"Ended while<br/>dispatch:running?"}
@@ -128,7 +128,7 @@ flowchart TD
     C2 -- "yes" --> SK
     C2 -- "no" --> C3{"Another dispatch:* label too?"}
     C3 -- "yes" --> SK
-    C3 -- "no" --> C4{"Every blocker done?<br/>native blocked-by, and the<br/>Dependencies / Blockers section"}
+    C3 -- "no" --> C4{"Every blocker done?<br/>native blocked-by, and the<br/>Dependencies / Blockers section;<br/>released or deployed, if marked so"}
     C4 -- "no, or unresolvable" --> WT(["Waits"])
     C4 -- "yes" --> CD{"Sub-issue of a type:epic:<br/>its type:design sub-issue done?"}
     CD -- "no, or it has none" --> WT
@@ -145,4 +145,4 @@ flowchart TD
 
 A design is needed only under a `type:epic` parent, and not for the design issue itself or an epic without one whose implementation has already begun.
 
-A blocker is done when it is closed as completed or, with `blocker_done = "merged_or_closed"`, when a PR that closes it has merged into its default branch.
+A blocker is done when it is closed as completed or, with `blocker_done = "merged_or_closed"`, when a PR that closes it has merged into its default branch. One marked `(released)` or `(deployed)` in the section must then also be contained in a published release, or in every commit the repository's `deployed_command` reports.

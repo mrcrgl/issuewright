@@ -14,6 +14,7 @@ mod health;
 mod hook;
 mod model;
 mod question;
+mod rollout;
 mod scheduler;
 mod session;
 mod setup_app;

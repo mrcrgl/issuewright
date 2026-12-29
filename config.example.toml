@@ -94,6 +94,11 @@ auto_merge = true
 # No new claims while this many issues wait for CI (dispatch:ci); CI fixes and
 # reviews still start. Unlimited by default.
 max_in_ci = 6
+# Prints the full SHA of every commit that runs now, one per line. Decides when a
+# blocker marked "(deployed)" is; without it, none is. Runs in issuewright's own
+# environment, for at most 30 seconds. See "Waiting for a release or a deployment"
+# in the README.
+# deployed_command = "curl -fsS https://example.com/version | jq -er .git_sha"
 # review_model = "opus"        # default: model
 # review_effort = "high"       # default: effort
 
