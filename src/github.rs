@@ -1514,40 +1514,166 @@ pub fn fetch_snapshot(gh: &Gh, repos: &[String]) -> Result<Snapshot> {
 }
 
 fn fetch_snapshot_with(gh: &Gh, repos: &[String], labels: &[&str]) -> Result<Snapshot> {
-    let mut snap = Snapshot::default();
-    let query = issues_query();
+    let mut parts = Vec::new();
     for repo in repos {
-        let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
-        let mut after: Option<String> = None;
-        loop {
-            let vars = json!({ "owner": owner, "name": name, "labels": labels, "after": after });
-            let (data, errors) = gh.graphql(&query, vars)?;
-            let issues = data
-                .get("repository")
-                .and_then(|r| r.get("issues"))
-                .with_context(|| format!("{repo}: no issues in response; errors: {errors:?}"))?;
-            for n in issues
-                .get("nodes")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default()
-            {
-                absorb_issue_node(&mut snap, &n)
-                    .with_context(|| format!("parsing an issue of {repo}"))?;
-            }
-            let page = &issues["pageInfo"];
-            if page["hasNextPage"].as_bool() != Some(true) {
-                break;
-            }
-            after = page["endCursor"].as_str().map(String::from);
-        }
+        parts.push((
+            fetch_issue_nodes(gh, repo, labels)?,
+            fetch_labeled_prs(gh, repo)?,
+        ));
     }
-    for repo in repos {
-        snap.prs.extend(fetch_labeled_prs(gh, repo)?);
+    assemble(gh, parts.iter().map(|(i, p)| (i.as_slice(), p.as_slice())))
+}
+
+/// The raw nodes of `repo`'s open issues with one of `labels`, every page.
+fn fetch_issue_nodes(gh: &Gh, repo: &str, labels: &[&str]) -> Result<Vec<Value>> {
+    let query = issues_query();
+    let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let vars = json!({ "owner": owner, "name": name, "labels": labels, "after": after });
+        let (data, errors) = gh.graphql(&query, vars)?;
+        let issues = data
+            .get("repository")
+            .and_then(|r| r.get("issues"))
+            .with_context(|| format!("{repo}: no issues in response; errors: {errors:?}"))?;
+        out.extend(issues["nodes"].as_array().into_iter().flatten().cloned());
+        let page = &issues["pageInfo"];
+        if page["hasNextPage"].as_bool() != Some(true) {
+            return Ok(out);
+        }
+        after = page["endCursor"].as_str().map(String::from);
+    }
+}
+
+/// The snapshot of each repository's issue nodes and labeled PRs, with the
+/// epics' sub-issues and the blockers' statuses, which are read afresh.
+fn assemble<'a>(
+    gh: &Gh,
+    parts: impl IntoIterator<Item = (&'a [Value], &'a [LabeledPr])>,
+) -> Result<Snapshot> {
+    let mut snap = Snapshot::default();
+    for (issues, prs) in parts {
+        for n in issues {
+            absorb_issue_node(&mut snap, n).context("parsing an issue")?;
+        }
+        snap.prs.extend(prs.iter().cloned());
     }
     fetch_sub_issues(gh, &mut snap)?;
     resolve_blockers(gh, &mut snap)?;
     Ok(snap)
+}
+
+/// When to read every repository again, changed or not: the stamps miss a
+/// change that moves no issue or PR of a watched repository, such as a
+/// blocker closing elsewhere or a sub-issue being linked.
+const FULL_POLL_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A stamp that changed this recently may not be the last change of its
+/// second, or GitHub may not list every change yet: it isn't trusted, and
+/// the repository is read again at the next poll.
+const UNSETTLED_SECS: i64 = 60;
+
+/// The poll's snapshot, reading again only the repositories that changed.
+///
+/// Reading every repository costs about two GraphQL points each per poll,
+/// which with a few dozen repositories eats most of the hourly 5,000 that
+/// every session of the same user shares. One query asks all of them when
+/// their newest issue and PR last changed, for one point; only the
+/// repositories whose answer differs are read again. Every
+/// `FULL_POLL_EVERY`, all of them are.
+#[derive(Default)]
+pub struct SnapshotCache {
+    repos: BTreeMap<String, CachedRepo>,
+    /// The last snapshot, for the same repositories in the same order.
+    last: Option<(Vec<String>, Snapshot)>,
+    full_at: Option<std::time::Instant>,
+}
+
+struct CachedRepo {
+    /// `None` while unsettled: read again next time.
+    stamp: Option<String>,
+    issues: Vec<Value>,
+    prs: Vec<LabeledPr>,
+}
+
+impl SnapshotCache {
+    pub fn fetch(&mut self, gh: &Gh, repos: &[String]) -> Result<Snapshot> {
+        let full = self.full_at.is_none_or(|t| t.elapsed() >= FULL_POLL_EVERY);
+        let stamps = repo_stamps(gh, repos, Timestamp::now())?;
+        let keys: Vec<String> = repos.iter().map(|r| r.to_lowercase()).collect();
+        self.repos.retain(|k, _| keys.contains(k));
+        let mut changed = false;
+        for (repo, key) in repos.iter().zip(&keys) {
+            let stamp = stamps.get(key).cloned().flatten();
+            let known = self.repos.get(key).and_then(|c| c.stamp.as_ref());
+            if !full && stamp.is_some() && known == stamp.as_ref() {
+                continue;
+            }
+            changed = true;
+            let issues = fetch_issue_nodes(gh, repo, &ALL_LABELS)?;
+            let prs = fetch_labeled_prs(gh, repo)?;
+            self.repos
+                .insert(key.clone(), CachedRepo { stamp, issues, prs });
+        }
+        if !changed
+            && let Some((ks, snap)) = &self.last
+            && *ks == keys
+        {
+            return Ok(snap.clone());
+        }
+        let snap = assemble(
+            gh,
+            keys.iter()
+                .filter_map(|k| self.repos.get(k))
+                .map(|c| (c.issues.as_slice(), c.prs.as_slice())),
+        )?;
+        if full {
+            self.full_at = Some(std::time::Instant::now());
+        }
+        self.last = Some((keys, snap.clone()));
+        Ok(snap)
+    }
+}
+
+/// Each repository's stamp, keyed by its lowercased name: its issue and PR
+/// counts and when its newest of each last changed. `None` for one that
+/// changed within `UNSETTLED_SECS` of `now`, or that couldn't be read.
+fn repo_stamps(
+    gh: &Gh,
+    repos: &[String],
+    now: Timestamp,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let newest = "(first: 1, orderBy: { field: UPDATED_AT, direction: DESC }) { totalCount nodes { updatedAt } }";
+    let mut q = String::from("query {\n");
+    for (i, repo) in repos.iter().enumerate() {
+        let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+        q.push_str(&format!(
+            "  r{i}: repository(owner: {owner:?}, name: {name:?}) {{ issues{newest} pullRequests{newest} }}\n"
+        ));
+    }
+    q.push('}');
+    let (data, _) = gh.graphql(&q, json!({}))?;
+    Ok(repos
+        .iter()
+        .enumerate()
+        .map(|(i, repo)| (repo.to_lowercase(), stamp(&data[format!("r{i}")], now)))
+        .collect())
+}
+
+fn stamp(repo: &Value, now: Timestamp) -> Option<String> {
+    let mut parts = Vec::new();
+    for c in ["issues", "pullRequests"] {
+        let conn = repo.get(c).filter(|v| !v.is_null())?;
+        let at = conn["nodes"][0]["updatedAt"].as_str().unwrap_or("-");
+        if let Ok(t) = at.parse::<Timestamp>()
+            && now.duration_since(t).as_secs() < UNSETTLED_SECS
+        {
+            return None;
+        }
+        parts.push(format!("{} {at}", conn["totalCount"].as_u64()?));
+    }
+    Some(parts.join(" / "))
 }
 
 /// Open pull requests of `repo` labeled `dispatch:review` or
@@ -2483,5 +2609,158 @@ esac
             ]
         );
         assert!(b.body.starts_with("### Dependencies"));
+    }
+
+    /// Live check of the poll's cost: `ISSUEWRIGHT_LIVE_REPOS=o/a,o/b cargo
+    /// test live_poll_cache -- --ignored --nocapture`. Prints how many
+    /// queries each of four polls in a row sent.
+    #[test]
+    #[ignore]
+    fn live_poll_cache() {
+        let repos: Vec<String> = std::env::var("ISSUEWRIGHT_LIVE_REPOS")
+            .unwrap()
+            .split(',')
+            .map(String::from)
+            .collect();
+        let mut gh = Gh::new(std::env::var("ISSUEWRIGHT_LIVE_GH_USER").ok().as_deref()).unwrap();
+        let dir = fresh_dir("live-poll-cache");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("gh");
+        let log = dir.join("calls");
+        let real = gh.bin.join(" ");
+        std::fs::write(
+            &wrapper,
+            format!("echo x >> '{}'\nexec {real} \"$@\"\n", log.display()),
+        )
+        .unwrap();
+        gh.bin = vec!["sh".into(), wrapper.display().to_string()];
+        let mut cache = SnapshotCache::default();
+        for poll in 1..=4 {
+            let snap = cache.fetch(&gh, &repos).unwrap();
+            let calls = std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .lines()
+                .count();
+            let _ = std::fs::remove_file(&log);
+            println!("poll {poll}: {} issues, {calls} queries", snap.issues.len());
+            std::thread::sleep(std::time::Duration::from_secs(20));
+        }
+    }
+
+    /// A stub `gh` for `SnapshotCache`: answers the stamps query from the
+    /// file `stamps`, each repository's issues with one ready issue, and logs
+    /// every query it is asked.
+    fn stub_polls(dir: &std::path::Path) -> Gh {
+        let script = format!(
+            r#"#!/bin/sh
+input=$(cat)
+name=$(printf '%s' "$input" | grep -o '"name":"[a-z]*"' | cut -d'"' -f4)
+case "$input" in
+  *UPDATED_AT*) echo stamps >> '{dir}/calls'; cat '{dir}/stamps';;
+  *"pullRequests(first: 50"*) echo "prs $name" >> '{dir}/calls'; echo '{{"data":{{"repository":{{"pullRequests":{{"nodes":[]}}}}}}}}';;
+  *"issues(first: 25"*) echo "issues $name" >> '{dir}/calls'; cat "{dir}/issues-$name";;
+  *) echo other >> '{dir}/calls'; echo '{{"data":{{}}}}';;
+esac
+"#,
+            dir = dir.display()
+        );
+        let gh = stub(dir, &script);
+        for name in ["a", "b"] {
+            let mut node = status_json(&format!("o/{name}"), 1, "OPEN", None, &[READY]);
+            node["body"] = json!("");
+            node["subIssuesSummary"] = json!({ "total": 0, "completed": 0 });
+            node["parent"] = Value::Null;
+            node["blockedBy"] = json!({ "nodes": [] });
+            let answer = json!({ "data": { "repository": { "issues": {
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": [node],
+            } } } });
+            std::fs::write(dir.join(format!("issues-{name}")), answer.to_string()).unwrap();
+        }
+        gh
+    }
+
+    fn stamps_json(a: &str, b: &str) -> String {
+        let repo = |at: &str| {
+            let newest = json!({ "totalCount": 3, "nodes": [{ "updatedAt": at }] });
+            json!({ "issues": newest, "pullRequests": newest })
+        };
+        json!({ "data": { "r0": repo(a), "r1": repo(b) } }).to_string()
+    }
+
+    /// The queries since the last call, and forgets them.
+    fn take_calls(dir: &std::path::Path) -> Vec<String> {
+        let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        let _ = std::fs::remove_file(dir.join("calls"));
+        calls.lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn a_poll_reads_again_only_the_repositories_that_changed() {
+        let dir = fresh_dir("poll-cache");
+        let gh = stub_polls(&dir);
+        let repos = vec!["o/a".to_string(), "o/b".to_string()];
+        let old = "2026-01-01T00:00:00Z";
+        std::fs::write(dir.join("stamps"), stamps_json(old, old)).unwrap();
+        let mut cache = SnapshotCache::default();
+
+        // The first poll reads everything.
+        let snap = cache.fetch(&gh, &repos).unwrap();
+        assert_eq!(snap.issues.len(), 2);
+        assert_eq!(
+            take_calls(&dir),
+            ["stamps", "issues a", "prs a", "issues b", "prs b"]
+        );
+
+        // Nothing changed: one query, and the same snapshot.
+        let again = cache.fetch(&gh, &repos).unwrap();
+        assert_eq!(take_calls(&dir), ["stamps"]);
+        assert_eq!(again.issues.len(), 2);
+
+        // b changed: only b is read again, a comes from the cache.
+        std::fs::write(dir.join("stamps"), stamps_json(old, "2026-01-02T00:00:00Z")).unwrap();
+        let snap = cache.fetch(&gh, &repos).unwrap();
+        assert_eq!(take_calls(&dir), ["stamps", "issues b", "prs b"]);
+        let mut found: Vec<String> = snap.issues.iter().map(|i| i.r().to_string()).collect();
+        found.sort();
+        assert_eq!(found, ["o/a#1", "o/b#1"]);
+
+        // A repository no longer watched leaves the snapshot.
+        let snap = cache.fetch(&gh, &repos[..1]).unwrap();
+        assert_eq!(snap.issues.len(), 1);
+    }
+
+    #[test]
+    fn a_change_of_the_last_minute_is_read_again_next_poll() {
+        let dir = fresh_dir("poll-unsettled");
+        let gh = stub_polls(&dir);
+        let repos = vec!["o/a".to_string(), "o/b".to_string()];
+        let old = "2026-01-01T00:00:00Z";
+        let now = Timestamp::now().to_string();
+        std::fs::write(dir.join("stamps"), stamps_json(old, &now)).unwrap();
+        let mut cache = SnapshotCache::default();
+        cache.fetch(&gh, &repos).unwrap();
+        take_calls(&dir);
+        cache.fetch(&gh, &repos).unwrap();
+        assert_eq!(take_calls(&dir), ["stamps", "issues b", "prs b"]);
+    }
+
+    #[test]
+    fn a_stamp_counts_and_dates_the_newest_issue_and_pr() {
+        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let repo = json!({
+            "issues": { "totalCount": 4, "nodes": [{ "updatedAt": "2026-06-01T11:00:00Z" }] },
+            "pullRequests": { "totalCount": 0, "nodes": [] },
+        });
+        assert_eq!(
+            stamp(&repo, now).as_deref(),
+            Some("4 2026-06-01T11:00:00Z / 0 -")
+        );
+        let recent = json!({
+            "issues": { "totalCount": 4, "nodes": [{ "updatedAt": "2026-06-01T11:59:30Z" }] },
+            "pullRequests": { "totalCount": 0, "nodes": [] },
+        });
+        assert_eq!(stamp(&recent, now), None);
+        assert_eq!(stamp(&Value::Null, now), None);
     }
 }
