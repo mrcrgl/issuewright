@@ -15,7 +15,7 @@ use jiff::{SignedDuration, Timestamp};
 use crate::app::ReviewApp;
 use crate::config::{Config, MergeMethod, RepoConfig};
 use crate::github::{
-    Checks, Gh, IssueBrief, MergeGates, Merged, fetch_snapshot, fetch_statuses,
+    Checks, Gh, IssueBrief, MergeGates, Merged, SnapshotCache, fetch_snapshot, fetch_statuses,
     latest_marker_approves, latest_verdict_approves,
 };
 use crate::health::{self, Alarms, Backoff, Event};
@@ -80,6 +80,8 @@ pub struct Daemon {
     backoff: RefCell<Backoff<(String, u64)>>,
     /// How far blockers marked `(released)` or `(deployed)` are.
     rollouts: RefCell<Rollouts>,
+    /// The poll's snapshot, read again only where a repository changed.
+    snapshots: RefCell<SnapshotCache>,
     /// Why new sessions wait for resources, if they do.
     hold: Option<String>,
     /// Whether that is only the load: a P0 issue still starts then.
@@ -164,6 +166,7 @@ impl Daemon {
             alarms: Alarms::default(),
             backoff: RefCell::default(),
             rollouts: RefCell::default(),
+            snapshots: RefCell::default(),
             hold: None,
             hold_is_load: false,
         })
@@ -261,18 +264,25 @@ impl Daemon {
         self.cfg.repos.iter().map(|r| r.name.clone()).collect()
     }
 
+    /// A snapshot read afresh from every repository.
     fn snapshot(&self) -> Result<Snapshot> {
-        let mut snap = fetch_snapshot(&self.gh, &self.repos())?;
+        let snap = fetch_snapshot(&self.gh, &self.repos())?;
+        Ok(self.with_design(snap))
+    }
+
+    fn with_design(&self, mut snap: Snapshot) -> Snapshot {
         if self.cfg.require_design {
             crate::design::require(&mut snap);
         }
-        Ok(snap)
+        snap
     }
 
-    /// The snapshot that schedules a poll: with the stages of the blockers
-    /// ready issues wait on.
+    /// The snapshot that schedules a poll: read again only from the
+    /// repositories that changed, with the stages of the blockers ready
+    /// issues wait on.
     fn poll_snapshot(&self) -> Result<Snapshot> {
-        let mut snap = self.snapshot()?;
+        let snap = self.snapshots.borrow_mut().fetch(&self.gh, &self.repos())?;
+        let mut snap = self.with_design(snap);
         self.rollouts.borrow_mut().begin_poll();
         let deps = rollout::wanted(&snap);
         self.resolve_stages(&deps, &mut snap);
