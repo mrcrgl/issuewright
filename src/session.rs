@@ -823,11 +823,21 @@ pub fn interactive_argv(
     (model, effort): (Option<&str>, Option<&str>),
     (name, start): (&str, &Start),
     settings_path: &Path,
-    (prompt, system_file): (&str, Option<&Path>),
+    (prompt_file, system_file): (&Path, Option<&Path>),
     permission_mode: Option<&str>,
 ) -> Vec<String> {
     let mut argv = vec!["env".to_string(), "-i".to_string()];
     argv.extend(env.iter().map(|(k, v)| format!("{k}={v}")));
+    // tmux refuses a command line over about 16 KiB, and the opening prompt
+    // alone is over 12 KiB. So the shell reads it from its file and puts it
+    // last on claude's command line, which takes far more; `exec` keeps the
+    // pane's pid on claude.
+    argv.extend([
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"p=$(cat -- "$0") || exit 1; exec "$@" "$p""#.into(),
+        prompt_file.to_string_lossy().into_owned(),
+    ]);
     argv.push(claude.to_string_lossy().into_owned());
     argv.push(format!("--remote-control={name}"));
     argv.extend(["--name".into(), name.to_string()]);
@@ -848,8 +858,7 @@ pub fn interactive_argv(
     if let Some(p) = permission_mode {
         argv.extend(["--permission-mode".into(), p.to_string()]);
     }
-    // From a file: tmux refuses a command line over about 16 KiB, and the
-    // system prompt alone comes close to that.
+    // From a file too, for the same reason.
     if let Some(f) = system_file {
         argv.extend([
             "--append-system-prompt-file".into(),
@@ -857,7 +866,6 @@ pub fn interactive_argv(
         ]);
     }
     argv.push("--".into());
-    argv.push(prompt.to_string());
     argv
 }
 
@@ -1573,7 +1581,7 @@ deny = ["Bash(rm -rf *)"]
                 (None, None),
                 ("app#7", s),
                 Path::new("s.json"),
-                ("go", Some(Path::new("system.md"))),
+                (Path::new("prompt.md"), Some(Path::new("system.md"))),
                 None,
             )
         };
@@ -1581,10 +1589,49 @@ deny = ["Bash(rm -rf *)"]
         assert!(new.windows(2).any(|w| w == ["--session-id", "id-1"]));
         let resumed = argv(&Start::Resume("id-1"));
         assert!(resumed.windows(2).any(|w| w == ["--resume", "id-1"]));
-        assert_eq!(resumed.last().map(String::as_str), Some("go"));
+        assert_eq!(resumed.last().map(String::as_str), Some("--"));
+        assert!(
+            resumed
+                .windows(2)
+                .any(|w| w[1] == "prompt.md" && w[0].contains("exec"))
+        );
         assert!(
             new.windows(2)
                 .any(|w| w == ["--append-system-prompt-file", "system.md"])
+        );
+    }
+
+    /// The prompt reaches claude whole, as its last argument, however long,
+    /// without passing through the command line tmux gets.
+    #[test]
+    fn the_prompt_is_read_from_its_file() {
+        let file =
+            std::env::temp_dir().join(format!("issuewright-prompt-{}.md", std::process::id()));
+        let prompt = format!(
+            "it's \"quoted\" $HOME `x`\n{}",
+            "long ".repeat(8000) + "end"
+        );
+        std::fs::write(&file, &prompt).unwrap();
+        let argv = interactive_argv(
+            Path::new("/bin/echo"),
+            &BTreeMap::new(),
+            (None, None),
+            ("app#7", &Start::New("id-1")),
+            Path::new("s.json"),
+            (&file, None),
+            None,
+        );
+        assert!(!argv.iter().any(|a| a.contains("long long")));
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let said = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            said.ends_with(&format!("-- {}\n", prompt.trim_end())),
+            "{said}"
         );
     }
 
