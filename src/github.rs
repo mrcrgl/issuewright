@@ -23,11 +23,53 @@ pub enum Merged {
     Now,
 }
 
+#[derive(Clone)]
 pub struct Gh {
     token: String,
     /// The `gh` command: the program, then any arguments before gh's own.
     /// Tests run a stub script as `sh <script>`.
     bin: Vec<String>,
+}
+
+/// Who reads a repository owner's data. The daemon reads as the review app's
+/// installation on the owner, whose rate limit isn't the user's; anything
+/// else reads as the user.
+pub trait Reader {
+    /// The client that reads repositories of `owner`.
+    fn gh_for(&self, owner: &str) -> Gh;
+
+    /// The client that reads `repo` (`owner/name`).
+    fn gh_for_repo(&self, repo: &str) -> Gh {
+        self.gh_for(repo.split_once('/').map_or(repo, |(o, _)| o))
+    }
+}
+
+impl Reader for Gh {
+    fn gh_for(&self, _owner: &str) -> Gh {
+        self.clone()
+    }
+}
+
+/// `refs` grouped by their repository's owner, lowercased.
+fn by_owner<'a>(refs: impl IntoIterator<Item = &'a IssueRef>) -> BTreeMap<String, Vec<IssueRef>> {
+    let mut out: BTreeMap<String, Vec<IssueRef>> = BTreeMap::new();
+    for r in refs {
+        let owner = r.repo.split_once('/').map_or(r.repo.as_str(), |(o, _)| o);
+        out.entry(owner.to_lowercase()).or_default().push(r.clone());
+    }
+    out
+}
+
+/// The briefs of `issues`, each read by its owner's client.
+pub fn issue_briefs(
+    reader: &dyn Reader,
+    issues: &[IssueRef],
+) -> Result<BTreeMap<(String, u64), IssueBrief>> {
+    let mut out = BTreeMap::new();
+    for (owner, refs) in by_owner(issues) {
+        out.extend(reader.gh_for(&owner).issue_briefs(&refs)?);
+    }
+    Ok(out)
 }
 
 impl Gh {
@@ -62,6 +104,14 @@ impl Gh {
 
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    /// The same client with another token, e.g. an app installation's.
+    pub fn with_other_token(&self, token: String) -> Self {
+        Self {
+            token,
+            bin: self.bin.clone(),
+        }
     }
 
     fn gh(&self) -> Command {
@@ -1509,16 +1559,17 @@ pub fn absorb_issue_node(snap: &mut Snapshot, v: &Value) -> Result<()> {
 }
 
 /// Builds the snapshot for the given `owner/name` repositories.
-pub fn fetch_snapshot(gh: &Gh, repos: &[String]) -> Result<Snapshot> {
+pub fn fetch_snapshot(gh: &dyn Reader, repos: &[String]) -> Result<Snapshot> {
     fetch_snapshot_with(gh, repos, &ALL_LABELS)
 }
 
-fn fetch_snapshot_with(gh: &Gh, repos: &[String], labels: &[&str]) -> Result<Snapshot> {
+fn fetch_snapshot_with(gh: &dyn Reader, repos: &[String], labels: &[&str]) -> Result<Snapshot> {
     let mut parts = Vec::new();
     for repo in repos {
+        let reader = gh.gh_for_repo(repo);
         parts.push((
-            fetch_issue_nodes(gh, repo, labels)?,
-            fetch_labeled_prs(gh, repo)?,
+            fetch_issue_nodes(&reader, repo, labels)?,
+            fetch_labeled_prs(&reader, repo)?,
         ));
     }
     assemble(gh, parts.iter().map(|(i, p)| (i.as_slice(), p.as_slice())))
@@ -1549,7 +1600,7 @@ fn fetch_issue_nodes(gh: &Gh, repo: &str, labels: &[&str]) -> Result<Vec<Value>>
 /// The snapshot of each repository's issue nodes and labeled PRs, with the
 /// epics' sub-issues and the blockers' statuses, which are read afresh.
 fn assemble<'a>(
-    gh: &Gh,
+    gh: &dyn Reader,
     parts: impl IntoIterator<Item = (&'a [Value], &'a [LabeledPr])>,
 ) -> Result<Snapshot> {
     let mut snap = Snapshot::default();
@@ -1598,7 +1649,7 @@ struct CachedRepo {
 }
 
 impl SnapshotCache {
-    pub fn fetch(&mut self, gh: &Gh, repos: &[String]) -> Result<Snapshot> {
+    pub fn fetch(&mut self, gh: &dyn Reader, repos: &[String]) -> Result<Snapshot> {
         let full = self.full_at.is_none_or(|t| t.elapsed() >= FULL_POLL_EVERY);
         let stamps = repo_stamps(gh, repos, Timestamp::now())?;
         let keys: Vec<String> = repos.iter().map(|r| r.to_lowercase()).collect();
@@ -1611,8 +1662,9 @@ impl SnapshotCache {
                 continue;
             }
             changed = true;
-            let issues = fetch_issue_nodes(gh, repo, &ALL_LABELS)?;
-            let prs = fetch_labeled_prs(gh, repo)?;
+            let reader = gh.gh_for_repo(repo);
+            let issues = fetch_issue_nodes(&reader, repo, &ALL_LABELS)?;
+            let prs = fetch_labeled_prs(&reader, repo)?;
             self.repos
                 .insert(key.clone(), CachedRepo { stamp, issues, prs });
         }
@@ -1640,25 +1692,32 @@ impl SnapshotCache {
 /// counts and when its newest of each last changed. `None` for one that
 /// changed within `UNSETTLED_SECS` of `now`, or that couldn't be read.
 fn repo_stamps(
-    gh: &Gh,
+    gh: &dyn Reader,
     repos: &[String],
     now: Timestamp,
 ) -> Result<BTreeMap<String, Option<String>>> {
     let newest = "(first: 1, orderBy: { field: UPDATED_AT, direction: DESC }) { totalCount nodes { updatedAt } }";
-    let mut q = String::from("query {\n");
-    for (i, repo) in repos.iter().enumerate() {
-        let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
-        q.push_str(&format!(
-            "  r{i}: repository(owner: {owner:?}, name: {name:?}) {{ issues{newest} pullRequests{newest} }}\n"
-        ));
+    let mut owners: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+    for repo in repos {
+        let (owner, _) = repo.split_once('/').context("repo is not owner/name")?;
+        owners.entry(owner.to_lowercase()).or_default().push(repo);
     }
-    q.push('}');
-    let (data, _) = gh.graphql(&q, json!({}))?;
-    Ok(repos
-        .iter()
-        .enumerate()
-        .map(|(i, repo)| (repo.to_lowercase(), stamp(&data[format!("r{i}")], now)))
-        .collect())
+    let mut out = BTreeMap::new();
+    for (owner, repos) in owners {
+        let mut q = String::from("query {\n");
+        for (i, repo) in repos.iter().enumerate() {
+            let (owner, name) = repo.split_once('/').context("repo is not owner/name")?;
+            q.push_str(&format!(
+                "  r{i}: repository(owner: {owner:?}, name: {name:?}) {{ issues{newest} pullRequests{newest} }}\n"
+            ));
+        }
+        q.push('}');
+        let (data, _) = gh.gh_for(&owner).graphql(&q, json!({}))?;
+        for (i, repo) in repos.iter().enumerate() {
+            out.insert(repo.to_lowercase(), stamp(&data[format!("r{i}")], now));
+        }
+    }
+    Ok(out)
 }
 
 fn stamp(repo: &Value, now: Timestamp) -> Option<String> {
@@ -1755,33 +1814,36 @@ pub fn parse_labeled_pr(v: &Value, repo: &str) -> Result<LabeledPr> {
 
 /// Fills in the sub-issues of every epic in the snapshot, a few epics per
 /// query.
-fn fetch_sub_issues(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
+fn fetch_sub_issues(reader: &dyn Reader, snap: &mut Snapshot) -> Result<()> {
     let epics: Vec<IssueRef> = snap.epics.values().map(|e| e.status.r.clone()).collect();
-    for chunk in epics.chunks(5) {
-        let mut q = String::from("query {\n");
-        for (i, r) in chunk.iter().enumerate() {
-            let (owner, name) = r.repo.split_once('/').unwrap_or(("", &r.repo));
-            q.push_str(&format!(
+    for (owner, epics) in by_owner(&epics) {
+        let gh = reader.gh_for(&owner);
+        for chunk in epics.chunks(5) {
+            let mut q = String::from("query {\n");
+            for (i, r) in chunk.iter().enumerate() {
+                let (owner, name) = r.repo.split_once('/').unwrap_or(("", &r.repo));
+                q.push_str(&format!(
                 "  e{i}: repository(owner: {owner:?}, name: {name:?}) {{ issue(number: {n}) {{ subIssues(first: 100) {{ nodes {{ {STATUS_FIELDS} }} }} }} }}\n",
                 n = r.number
             ));
-        }
-        q.push('}');
-        let (data, errors) = gh.graphql(&q, json!({}))?;
-        for (i, r) in chunk.iter().enumerate() {
-            let Some(issue) = data
-                .get(format!("e{i}"))
-                .and_then(|v| v.get("issue"))
-                .filter(|v| !v.is_null())
-            else {
-                bail!("epic {r}: sub-issues not readable; errors: {errors:?}");
-            };
-            let subs = nodes(issue, "subIssues")
-                .iter()
-                .map(parse_status)
-                .collect::<Result<Vec<_>>>()?;
-            if let Some(e) = snap.epics.get_mut(&r.key()) {
-                e.sub_issues = subs;
+            }
+            q.push('}');
+            let (data, errors) = gh.graphql(&q, json!({}))?;
+            for (i, r) in chunk.iter().enumerate() {
+                let Some(issue) = data
+                    .get(format!("e{i}"))
+                    .and_then(|v| v.get("issue"))
+                    .filter(|v| !v.is_null())
+                else {
+                    bail!("epic {r}: sub-issues not readable; errors: {errors:?}");
+                };
+                let subs = nodes(issue, "subIssues")
+                    .iter()
+                    .map(parse_status)
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some(e) = snap.epics.get_mut(&r.key()) {
+                    e.sub_issues = subs;
+                }
             }
         }
     }
@@ -1791,7 +1853,7 @@ fn fetch_sub_issues(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
 /// Looks up the status of every blocker (native or from the body) the
 /// snapshot doesn't hold yet, once per blocker. A body reference may also
 /// point at a pull request; it counts as done once merged.
-fn resolve_blockers(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
+fn resolve_blockers(gh: &dyn Reader, snap: &mut Snapshot) -> Result<()> {
     let mut wanted: BTreeMap<(String, u64), IssueRef> = BTreeMap::new();
     for i in &snap.issues {
         let body = i.body_blockers.iter().map(|d| &d.r);
@@ -1807,8 +1869,11 @@ fn resolve_blockers(gh: &Gh, snap: &mut Snapshot) -> Result<()> {
 
 /// Adds the status of each of `wanted`, issues or pull requests, to
 /// `snap.others`, or to `snap.unresolved` why it has none.
-pub fn fetch_statuses(gh: &Gh, wanted: &[IssueRef], snap: &mut Snapshot) -> Result<()> {
-    let unexpected = look_up_statuses(gh, wanted, snap)?;
+pub fn fetch_statuses(reader: &dyn Reader, wanted: &[IssueRef], snap: &mut Snapshot) -> Result<()> {
+    let mut unexpected = Vec::new();
+    for (owner, refs) in by_owner(wanted) {
+        unexpected.extend(look_up_statuses(&reader.gh_for(&owner), &refs, snap)?);
+    }
     if !unexpected.is_empty() {
         eprintln!("issuewright: blocker lookup errors: {unexpected:?}");
     }
@@ -2645,6 +2710,50 @@ esac
             println!("poll {poll}: {} issues, {calls} queries", snap.issues.len());
             std::thread::sleep(std::time::Duration::from_secs(20));
         }
+    }
+
+    /// Reads `o/*` and `p/*` with a client of their own each.
+    struct TwoOwners {
+        o: Gh,
+        p: Gh,
+    }
+
+    impl Reader for TwoOwners {
+        fn gh_for(&self, owner: &str) -> Gh {
+            match owner {
+                "o" => self.o.clone(),
+                "p" => self.p.clone(),
+                other => panic!("no client for {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn each_owner_is_read_with_its_own_client() {
+        let dir = fresh_dir("two-owners");
+        let gh = stub(
+            &dir,
+            &format!(
+                "#!/bin/sh\ncat > /dev/null\necho \"$GH_TOKEN\" >> '{}/calls'\necho '{{\"data\":{{}}}}'\n",
+                dir.display()
+            ),
+        );
+        let reader = TwoOwners {
+            o: gh.with_other_token("token-o".into()),
+            p: gh.with_other_token("token-p".into()),
+        };
+        let wanted = [
+            IssueRef::new("o/a", 1),
+            IssueRef::new("p/b", 2),
+            IssueRef::new("O/c", 3),
+        ];
+        let mut snap = Snapshot::default();
+        fetch_statuses(&reader, &wanted, &mut snap).unwrap();
+        // One query per owner, whatever the case of its name.
+        let mut calls = take_calls(&dir);
+        calls.sort();
+        assert_eq!(calls, ["token-o", "token-p"]);
+        assert_eq!(snap.unresolved.len(), 3);
     }
 
     /// A stub `gh` for `SnapshotCache`: answers the stamps query from the

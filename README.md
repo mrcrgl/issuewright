@@ -380,6 +380,8 @@ At start, issuewright prints a warning for each `auto_merge` repository where th
 
 GitHub doesn't count an approval from the PR's author, and sessions open PRs under your account. So reviewers act as a GitHub App, whose approval counts toward required reviews. Without `[review_app]`, reviews are disabled, except in repositories that [review without it](#reviews-without-the-app).
 
+issuewright also reads GitHub as the app: the poll, CI and merge checks, epics, releases and `watch`'s Triage list. Each installation of the app (your account, each organization) has a GraphQL rate limit of its own, at least 5,000 points an hour, while your account's is shared with every session and tool you run. Where the app isn't installed, issuewright reads as you; if a token can't be had, it logs why and reads as you for ten minutes. Everything it writes (labels, comments, merges) and the branch protection check stay yours. Install the app on all watched repositories to keep its reads off your rate limit.
+
 The quick way:
 
 ```

@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use jiff::{SignedDuration, Timestamp};
 
-use crate::app::ReviewApp;
+use crate::app::{AppReader, AppTokens, ReviewApp};
 use crate::config::{Config, MergeMethod, RepoConfig};
 use crate::github::{
-    Checks, Gh, IssueBrief, MergeGates, Merged, SnapshotCache, fetch_snapshot, fetch_statuses,
-    latest_marker_approves, latest_verdict_approves,
+    Checks, Gh, IssueBrief, MergeGates, Merged, Reader, SnapshotCache, fetch_snapshot,
+    fetch_statuses, issue_briefs, latest_marker_approves, latest_verdict_approves,
 };
 use crate::health::{self, Alarms, Backoff, Event};
 use crate::model::*;
@@ -82,6 +82,8 @@ pub struct Daemon {
     rollouts: RefCell<Rollouts>,
     /// The poll's snapshot, read again only where a repository changed.
     snapshots: RefCell<SnapshotCache>,
+    /// The review app's installation tokens, which issuewright reads with.
+    app_tokens: AppTokens,
     /// Why new sessions wait for resources, if they do.
     hold: Option<String>,
     /// Whether that is only the load: a P0 issue still starts then.
@@ -167,6 +169,7 @@ impl Daemon {
             backoff: RefCell::default(),
             rollouts: RefCell::default(),
             snapshots: RefCell::default(),
+            app_tokens: AppTokens::default(),
             hold: None,
             hold_is_load: false,
         })
@@ -260,13 +263,25 @@ impl Daemon {
         self.hold = hold;
     }
 
+    /// Reads as the review app's installation on a repository's owner, whose
+    /// rate limit isn't shared with the sessions; as the user where the app
+    /// isn't installed, or without one. Writes stay the user's.
+    fn reader(&self) -> AppReader<'_> {
+        self.app_tokens.reader(self.app.as_ref(), &self.gh)
+    }
+
+    /// The client that reads `repo`.
+    fn read(&self, repo: &str) -> Gh {
+        self.reader().gh_for_repo(repo)
+    }
+
     fn repos(&self) -> Vec<String> {
         self.cfg.repos.iter().map(|r| r.name.clone()).collect()
     }
 
     /// A snapshot read afresh from every repository.
     fn snapshot(&self) -> Result<Snapshot> {
-        let snap = fetch_snapshot(&self.gh, &self.repos())?;
+        let snap = fetch_snapshot(&self.reader(), &self.repos())?;
         Ok(self.with_design(snap))
     }
 
@@ -281,7 +296,10 @@ impl Daemon {
     /// repositories that changed, with the stages of the blockers ready
     /// issues wait on.
     fn poll_snapshot(&self) -> Result<Snapshot> {
-        let snap = self.snapshots.borrow_mut().fetch(&self.gh, &self.repos())?;
+        let snap = self
+            .snapshots
+            .borrow_mut()
+            .fetch(&self.reader(), &self.repos())?;
         let mut snap = self.with_design(snap);
         self.rollouts.borrow_mut().begin_poll();
         let deps = rollout::wanted(&snap);
@@ -298,7 +316,7 @@ impl Daemon {
             .collect();
         self.rollouts
             .borrow_mut()
-            .resolve(&self.gh, &commands, &self.policy(), deps, snap);
+            .resolve(&self.reader(), &commands, &self.policy(), deps, snap);
     }
 
     fn policy(&self) -> Policy {
@@ -411,6 +429,11 @@ impl Daemon {
                     let _ = self.state.save_status(&st);
                 }
             }
+            for f in self.app_tokens.take_failures() {
+                self.error(&format!(
+                    "reading as the review app failed, reading as you: {f}"
+                ));
+            }
             self.raise_alarms();
             if self.opts.once {
                 break;
@@ -499,6 +522,7 @@ impl Daemon {
                 },
                 None => None,
             };
+            self.app_tokens.clear();
         }
         let mut on_restart = Vec::new();
         if new.home != self.cfg.home {
@@ -609,7 +633,7 @@ impl Daemon {
             } else {
                 // Read anew: the session sets the label right before it exits.
                 if lock.kind == Kind::Implement {
-                    match self.gh.state_and_labels(&lock.issue) {
+                    match self.read(&lock.issue.repo).state_and_labels(&lock.issue) {
                         Ok(Some((true, labels))) if has_label(&labels, NEEDS_INPUT) => {
                             self.remember_question(&lock)?;
                         }
@@ -644,7 +668,7 @@ impl Daemon {
     /// after setting its verdict, which may postdate the snapshot.
     fn review_ended(&self, lock: &SlotLock) -> Result<()> {
         let subject = &lock.issue;
-        match self.gh.state_and_labels(subject)? {
+        match self.read(&subject.repo).state_and_labels(subject)? {
             Some((_, labels)) if has_label(&labels, APPROVED) => self.merge(lock, subject)?,
             Some((open, labels)) if awaits_review(open, &labels) => {
                 self.log(&format!(
@@ -860,11 +884,14 @@ impl Daemon {
             .epics_searched
             .is_none_or(|t| t.elapsed() >= EPIC_SEARCH);
         if search {
-            let found = self.gh.open_epics(&self.repos())?;
+            let mut found = Vec::new();
+            for repo in self.repos() {
+                found.extend(self.read(&repo).open_epics(std::slice::from_ref(&repo))?);
+            }
             refs.extend(found.into_iter().map(|r| (r.key(), r)));
         }
         let refs: Vec<IssueRef> = refs.into_values().collect();
-        let mut briefs = self.gh.issue_briefs(&refs)?;
+        let mut briefs = issue_briefs(&self.reader(), &refs)?;
         briefs.retain(|_, b| b.state == IssueState::Open && b.sub_issues > 0);
         self.epics = briefs;
         if search {
@@ -1194,7 +1221,7 @@ impl Daemon {
         let branch = if avoid_merged {
             let b = slots::unmerged_branch(branch, |b| {
                 Ok((
-                    self.gh.merged_pr_heads(&repo.name, b)?,
+                    self.read(&repo.name).merged_pr_heads(&repo.name, b)?,
                     slots::remote_tip(&slot, b, token)?,
                 ))
             })?;
@@ -1535,7 +1562,7 @@ impl Daemon {
         let briefs = if missing.is_empty() {
             BTreeMap::new()
         } else {
-            self.gh.issue_briefs(&missing)?
+            issue_briefs(&self.reader(), &missing)?
         };
         for mut lock in locks {
             let done = session_done(&lock, snap);
@@ -1680,7 +1707,7 @@ impl Daemon {
             return Ok(());
         }
         let refs: Vec<IssueRef> = epics.into_values().collect();
-        let briefs = self.gh.issue_briefs(&refs)?;
+        let briefs = issue_briefs(&self.reader(), &refs)?;
         let checked = self.state.epic_checks()?;
         for b in briefs.values() {
             if b.state != IssueState::Open {
@@ -1731,7 +1758,7 @@ impl Daemon {
                 None => missing.push(d.r.clone()),
             }
         }
-        fetch_statuses(&self.gh, &missing, &mut known)?;
+        fetch_statuses(&self.reader(), &missing, &mut known)?;
         self.resolve_stages(blockers, &mut known);
         let policy = self.policy();
         Ok(blockers
@@ -1744,7 +1771,7 @@ impl Daemon {
     /// so the same epic isn't checked again until something changes.
     fn record_epic_check(&self, snap: &Snapshot, epic: &IssueRef) -> Result<()> {
         let mut checked = self.state.epic_checks()?;
-        let brief = self.gh.issue_briefs(std::slice::from_ref(epic))?;
+        let brief = issue_briefs(&self.reader(), std::slice::from_ref(epic))?;
         match brief.get(&epic.key()) {
             Some(b) if b.state == IssueState::Open => {
                 let blockers = self.blockers_done(snap, &b.blockers)?;
@@ -1873,7 +1900,7 @@ impl Daemon {
                 )?;
                 continue;
             }
-            let pr = match self.gh.open_pr(issue.r()) {
+            let pr = match self.read(&issue.r().repo).open_pr(issue.r()) {
                 Ok(Some(pr)) if !pr.draft => pr,
                 Ok(Some(pr)) => {
                     // A draft may still become ready; say so once and wait.
@@ -2045,7 +2072,7 @@ impl Daemon {
     /// Whether `pr` can be reviewed now, asked right before the review: the
     /// default branch may have moved since CI turned green.
     fn review_gate(&self, pr: &IssueRef) -> Result<ReviewGate> {
-        Ok(review_gate(&self.gh.mergeable(pr)?.0))
+        Ok(review_gate(&self.read(&pr.repo).mergeable(pr)?.0))
     }
 
     /// Starts a reviewer session on `pr`. `subject` holds the labels: the
@@ -2124,7 +2151,7 @@ impl Daemon {
     /// reviewer just ended is `dispatch:merging` (or closed) by now, and must
     /// not get a second reviewer, or be handed back for lacking an open PR.
     fn still_awaits_review(&self, r: &IssueRef) -> bool {
-        match self.gh.state_and_labels(r) {
+        match self.read(&r.repo).state_and_labels(r) {
             Ok(Some((open, labels))) => awaits_review(open, &labels),
             Ok(None) => false,
             Err(e) => {
@@ -2137,7 +2164,7 @@ impl Daemon {
     /// Whether `r` is still `dispatch:running`, from its current labels.
     /// When GitHub can't be asked, the snapshot's answer (yes) stands.
     fn still_running(&self, r: &IssueRef) -> bool {
-        match self.gh.state_and_labels(r) {
+        match self.read(&r.repo).state_and_labels(r) {
             Ok(Some((open, labels))) => open && has_label(&labels, RUNNING),
             Ok(None) => false,
             Err(e) => {
@@ -2213,7 +2240,7 @@ impl Daemon {
 
     fn check_ci_of(&self, issue: &Issue) -> Result<()> {
         let r = issue.r();
-        let Some(pr) = self.gh.open_pr(r)? else {
+        let Some(pr) = self.read(&r.repo).open_pr(r)? else {
             return self.hand_back(
                 r,
                 CI,
@@ -2223,7 +2250,7 @@ impl Daemon {
                 ),
             );
         };
-        let checks = self.gh.checks(&pr.r)?;
+        let checks = self.read(&pr.r.repo).checks(&pr.r)?;
         let key = History::key(r);
         let mut w = self.state.ci_watch()?;
         let seen = match w.seen.get(&key) {
@@ -2250,7 +2277,7 @@ impl Daemon {
         if verdict == CiVerdict::Pending || !self.still_waits_for_ci(r) {
             return Ok(());
         }
-        let next = after_ci(&verdict, || Ok(self.gh.mergeable(&pr.r)?.0))?;
+        let next = after_ci(&verdict, || Ok(self.read(&pr.r.repo).mergeable(&pr.r)?.0))?;
         if next == AfterCi::Wait {
             return Ok(());
         }
@@ -2539,14 +2566,15 @@ impl Daemon {
     fn check_merging_of(&self, issue: &Issue) -> Result<()> {
         let r = issue.r();
         // Merged meanwhile: GitHub closes the issue.
-        let Some(pr) = self.gh.open_pr(r)? else {
+        let Some(pr) = self.read(&r.repo).open_pr(r)? else {
             return Ok(());
         };
-        let (mergeable, auto_merge) = self.gh.mergeable(&pr.r)?;
+        let (mergeable, auto_merge) = self.read(&pr.r.repo).mergeable(&pr.r)?;
         if mergeable != "CONFLICTING" {
             return Ok(());
         }
-        if !matches!(self.gh.state_and_labels(r)?, Some((true, l)) if has_label(&l, MERGING)) {
+        if !matches!(self.read(&r.repo).state_and_labels(r)?, Some((true, l)) if has_label(&l, MERGING))
+        {
             return Ok(());
         }
         let repo = self
@@ -2629,10 +2657,11 @@ impl Daemon {
     fn check_changes_requested_of(&self, issue: &Issue) -> Result<()> {
         let r = issue.r();
         // The snapshot may predate a change by hand.
-        if !matches!(self.gh.state_and_labels(r)?, Some((true, l)) if has_label(&l, CHANGES)) {
+        if !matches!(self.read(&r.repo).state_and_labels(r)?, Some((true, l)) if has_label(&l, CHANGES))
+        {
             return Ok(());
         }
-        let Some(pr) = self.gh.open_pr(r)? else {
+        let Some(pr) = self.read(&r.repo).open_pr(r)? else {
             return self.hand_back(
                 r,
                 CHANGES,
@@ -2700,7 +2729,7 @@ impl Daemon {
 
     /// Whether `r` is still open and `dispatch:ci`, from its current labels.
     fn still_waits_for_ci(&self, r: &IssueRef) -> bool {
-        matches!(self.gh.state_and_labels(r), Ok(Some((true, labels))) if has_label(&labels, CI))
+        matches!(self.read(&r.repo).state_and_labels(r), Ok(Some((true, labels))) if has_label(&labels, CI))
     }
 
     /// Swaps `from` for `dispatch:needs-input`, with `body` as the reason.
@@ -2737,7 +2766,7 @@ impl Daemon {
         // it. The app's approving review of exactly this commit is, or without
         // the app a review comment whose marker approves it.
         let login = self.reviewer_login(repo)?;
-        let reviews = self.gh.reviews(&rv.pr)?;
+        let reviews = self.read(&rv.pr.repo).reviews(&rv.pr)?;
         let (approved, missing) = if repo.review_without_app {
             (
                 latest_marker_approves(&reviews, &login, &rv.head_sha),
