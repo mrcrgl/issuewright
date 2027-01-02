@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use jiff::Timestamp;
 
+use crate::app::{AppTokens, ReviewApp};
 use crate::config::Config;
-use crate::github::Gh;
+use crate::github::{Gh, Reader};
 use crate::model::*;
 
 /// How often the list is loaded without being asked to.
@@ -122,8 +123,13 @@ impl List {
         let (wake, woken) = mpsc::channel();
         let user = cfg.gh_user.clone();
         let repos: Vec<String> = cfg.repos.iter().map(|r| r.name.clone()).collect();
+        let app = cfg.review_app.clone();
         std::thread::spawn(move || {
-            while load(user.as_deref(), &repos, &tx).is_ok() {
+            // Read as the review app where it's installed, whose rate limit
+            // isn't the one the sessions share; as the user otherwise.
+            let app = app.and_then(|a| ReviewApp::load(&a).ok());
+            let tokens = AppTokens::default();
+            while load(user.as_deref(), &repos, &tx, app.as_ref(), &tokens).is_ok() {
                 if woken.recv_timeout(RELOAD) == Err(RecvTimeoutError::Disconnected) {
                     return;
                 }
@@ -235,18 +241,21 @@ fn load(
     user: Option<&str>,
     repos: &[String],
     news: &Sender<News>,
+    app: Option<&ReviewApp>,
+    tokens: &AppTokens,
 ) -> Result<(), mpsc::SendError<News>> {
     news.send(News::Started(repos.len()))?;
     let gh = match Gh::new(user) {
         Ok(gh) => gh,
         Err(e) => return news.send(News::Done(Err(e))),
     };
+    let reader = tokens.reader(app, &gh);
     for name in repos {
         let asked = Instant::now();
         news.send(News::Repo {
             name: name.clone(),
             asked,
-            issues: gh.undecided(name),
+            issues: reader.gh_for_repo(name).undecided(name),
         })?;
     }
     news.send(News::Done(Ok(())))

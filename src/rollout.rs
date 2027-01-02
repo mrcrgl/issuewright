@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use jiff::SignedDuration;
 
-use crate::github::{Gh, Release};
+use crate::github::{Gh, Reader, Release};
 use crate::model::*;
 use crate::scheduler::{Policy, blocker_done};
 
@@ -39,6 +39,16 @@ impl Source for Gh {
     }
     fn contains(&self, repo: &str, base: &str, head: &str) -> Result<Option<bool>> {
         Gh::contains(self, repo, base, head)
+    }
+}
+
+/// Each repository read by its owner's client, e.g. the review app's.
+impl Source for crate::app::AppReader<'_> {
+    fn releases(&self, repo: &str) -> Result<Vec<Release>> {
+        self.gh_for_repo(repo).releases(repo)
+    }
+    fn contains(&self, repo: &str, base: &str, head: &str) -> Result<Option<bool>> {
+        self.gh_for_repo(repo).contains(repo, base, head)
     }
 }
 
