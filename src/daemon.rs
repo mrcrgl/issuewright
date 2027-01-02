@@ -1308,13 +1308,19 @@ impl Daemon {
                 .join(format!("{}-{}.system.md", repo.short(), index));
         std::fs::write(&system_path, system_prompt(kind, &issuewright))
             .with_context(|| format!("writing {}", system_path.display()))?;
+        let prompt_path =
+            self.state
+                .session_dir()
+                .join(format!("{}-{}.prompt.md", repo.short(), index));
+        std::fs::write(&prompt_path, prompt)
+            .with_context(|| format!("writing {}", prompt_path.display()))?;
         let argv = session::interactive_argv(
             &self.claude,
             &env,
             session::model_effort(repo, kind),
             (name, &l.start),
             &settings_path,
-            (prompt, Some(&system_path)),
+            (&prompt_path, Some(&system_path)),
             session::permission_mode(&self.cfg, repo),
         );
         tmux::new_window(&self.cfg.tmux_session, name, &slot.dir, &argv)
